@@ -431,6 +431,8 @@ class CropOrPad(SpatialTransform):
         >>> transform = tio.CropOrPad(target_shape=256, padding_mode='mean')
     """
 
+    _supports_apply_with_params = False
+
     def __init__(
         self,
         target_shape: TargetShapeParam,
@@ -483,9 +485,10 @@ class CropOrPad(SpatialTransform):
         if self.copy:
             subject = _copy.deepcopy(subject)
 
-        if torch.rand(1).item() > self.p:
+        if torch.rand(1).item() >= self.p:
             return subject.tio_default_image if is_image else subject
 
+        self._check_spatial_annotations(subject)
         first_image = next(iter(subject.images.values()))
         current_shape: TypeThreeInts = first_image.spatial_shape
         target_voxels = _to_voxels(

@@ -19,10 +19,14 @@ from einops import rearrange
 from torch import Tensor
 from torch import nn
 
+from ..data.batch import _BATCH_META_KEYS
 from ..data.batch import ImagesBatch
 from ..data.batch import SubjectsBatch
+from ..data.batch import _slice_params
+from ..data.bboxes import BoundingBoxes
 from ..data.image import Image
 from ..data.image import ScalarImage
+from ..data.points import Points
 from ..data.subject import Subject
 
 
@@ -47,23 +51,115 @@ class AppliedTransform:
 _TRANSFORM_REGISTRY: dict[str, type[Transform]] = {}
 
 
-def _all_elements_gated_out(params: dict[str, Any]) -> bool:
-    """Whether per-element gating masked out every batch element.
-
-    Args:
-        params: The parameter dict produced by `make_params`, possibly
-            carrying a `_keep` mask added by `_tag_batched`.
-
-    Returns:
-        `True` only when a `_keep` mask is present and none of its
-        elements are kept, i.e. the transform was an exact no-op.
-    """
-    keep = params.get("_keep")
-    return keep is not None and not any(keep)
-
-
 def _copy_optional_list(value: list[str] | None) -> list[str] | None:
     return None if value is None else list(value)
+
+
+def _image_has_annotations(image: Image) -> bool:
+    return bool(image.points or image.bounding_boxes)
+
+
+def _subject_has_annotations(subject: Subject) -> bool:
+    return bool(
+        subject.points
+        or subject.bounding_boxes
+        or any(_image_has_annotations(image) for image in subject.images.values())
+    )
+
+
+def _value_has_annotations(value: Any) -> bool:
+    if isinstance(value, (Points, BoundingBoxes)):
+        return True
+    if isinstance(value, Image):
+        return _image_has_annotations(value)
+    return False
+
+
+def _data_has_annotations(data: Any) -> bool:
+    match data:
+        case SubjectsBatch() | ImagesBatch():
+            return data.has_annotations
+        case Subject():
+            return _subject_has_annotations(data)
+        case Image():
+            return _image_has_annotations(data)
+        case dict():
+            return any(_value_has_annotations(value) for value in data.values())
+        case _:
+            return False
+
+
+def _has_batched_param_metadata(params: dict[str, Any]) -> bool:
+    return any(key in params for key in _BATCH_META_KEYS)
+
+
+def _get_expected_batch_size(
+    params: dict[str, Any],
+    batch: SubjectsBatch,
+) -> int:
+    if "_batch_size" not in params or "_batched_keys" not in params:
+        msg = "Batched params must define both _batch_size and _batched_keys."
+        raise ValueError(msg)
+    expected_size = params["_batch_size"]
+    if (
+        isinstance(expected_size, bool)
+        or not isinstance(expected_size, int)
+        or expected_size < 1
+    ):
+        msg = f"_batch_size must be a positive integer, got {expected_size!r}"
+        raise ValueError(msg)
+    if expected_size != batch.batch_size:
+        msg = (
+            f"Parameter batch size {expected_size} does not match"
+            f" input batch size {batch.batch_size}"
+        )
+        raise ValueError(msg)
+    return expected_size
+
+
+def _get_batched_keys(params: dict[str, Any]) -> list[str]:
+    batched_keys = params["_batched_keys"]
+    if not isinstance(batched_keys, list) or not all(
+        isinstance(key, str) for key in batched_keys
+    ):
+        msg = "_batched_keys must be a list of parameter names"
+        raise ValueError(msg)
+    if len(set(batched_keys)) != len(batched_keys):
+        msg = "_batched_keys contains duplicate parameter names"
+        raise ValueError(msg)
+    return batched_keys
+
+
+def _validate_batched_value(
+    params: dict[str, Any],
+    key: str,
+    expected_size: int,
+) -> None:
+    if key not in params:
+        msg = f"Batched parameter {key!r} is missing"
+        raise ValueError(msg)
+    value = params[key]
+    if not isinstance(value, list):
+        msg = f"Batched parameter {key!r} must be a list"
+        raise ValueError(msg)
+    if len(value) != expected_size:
+        msg = (
+            f"Batched parameter {key!r} must contain"
+            f" {expected_size} values, got {len(value)}"
+        )
+        raise ValueError(msg)
+
+
+def _validate_keep(params: dict[str, Any], expected_size: int) -> None:
+    if "_keep" not in params:
+        return
+    keep = params["_keep"]
+    if not isinstance(keep, list) or len(keep) != expected_size:
+        msg = f"_keep must contain {expected_size} boolean values, got {keep!r}"
+        raise ValueError(msg)
+    if not all(type(value) is bool for value in keep):
+        msg = "_keep values must be booleans"
+        raise ValueError(msg)
 
 
 class Transform(nn.Module):
@@ -109,6 +205,8 @@ class Transform(nn.Module):
         exclude: Sequence of strings with the names of the images to
             which the transform will *not* be applied.
     """
+
+    _supports_apply_with_params = True
 
     def __init__(
         self,
@@ -217,41 +315,220 @@ class Transform(nn.Module):
         Args:
             data: Input data to transform.
         """
+        return self._execute(data, params=None, sample_params=True)
+
+    @overload
+    def apply_with_params(
+        self,
+        data: Subject,
+        params: dict[str, Any],
+    ) -> Subject: ...
+    @overload
+    def apply_with_params(
+        self,
+        data: Image,
+        params: dict[str, Any],
+    ) -> Image: ...
+    @overload
+    def apply_with_params(
+        self,
+        data: Tensor,
+        params: dict[str, Any],
+    ) -> Tensor: ...
+    @overload
+    def apply_with_params(
+        self,
+        data: np.ndarray,
+        params: dict[str, Any],
+    ) -> np.ndarray: ...
+    @overload
+    def apply_with_params(
+        self,
+        data: sitk.Image,
+        params: dict[str, Any],
+    ) -> sitk.Image: ...
+    @overload
+    def apply_with_params(
+        self,
+        data: nib.Nifti1Image,
+        params: dict[str, Any],
+    ) -> nib.Nifti1Image: ...
+    @overload
+    def apply_with_params(
+        self,
+        data: dict,
+        params: dict[str, Any],
+    ) -> dict: ...
+    @overload
+    def apply_with_params(
+        self,
+        data: ImagesBatch,
+        params: dict[str, Any],
+    ) -> ImagesBatch: ...
+    @overload
+    def apply_with_params(
+        self,
+        data: SubjectsBatch,
+        params: dict[str, Any],
+    ) -> SubjectsBatch: ...
+
+    def apply_with_params(
+        self,
+        data: Any,
+        params: dict[str, Any],
+    ) -> Any:
+        """Apply an exact parameter set without sampling.
+
+        Args:
+            data: Input data to transform.
+            params: Exact parameters accepted by `apply_transform`.
+
+        Returns:
+            Transformed data with the same type as the input.
+
+        Raises:
+            TypeError: If `params` is not a dictionary.
+            NotImplementedError: If the transform does not expose a
+                compatible exact-parameter kernel.
+            ValueError: If per-instance parameter dimensions do not
+                match the input batch.
+        """
+        if not self._supports_apply_with_params:
+            msg = (
+                f"{type(self).__name__}.apply_with_params() is not supported"
+                " because this transform does not expose a compatible exact"
+                " parameter kernel."
+            )
+            raise NotImplementedError(msg)
+        if not isinstance(params, dict):
+            msg = f"Expected params to be a dict, got {type(params).__name__}"
+            raise TypeError(msg)
+        return self._execute(
+            data,
+            params=_copy.deepcopy(params),
+            sample_params=False,
+        )
+
+    def _execute(
+        self,
+        data: Any,
+        *,
+        params: dict[str, Any] | None,
+        sample_params: bool,
+    ) -> Any:
+        """Run the shared transform lifecycle."""
         if self.copy:
             data = _copy.deepcopy(data)
         batch, unwrap = self._wrap(data)
-        # When per-element gating is active, the transform handles the
-        # probability itself (masked-out elements get identity params),
-        # so skip the batch-wide coin flip here. Apply iff rand < p, so
-        # p=0 is always a no-op and p=1 always applies.
-        if not self._per_instance_p_active(batch) and torch.rand(1).item() >= self.p:
+        if sample_params and self._should_skip(batch):
             return unwrap(batch)
-        params = self.make_params(batch)
-        batch = self.apply_transform(batch, params)
-        # Record history on the batch, unless every element was gated out by
-        # per-element probability: that is an exact no-op, and recording it
-        # would let history replay (e.g. an invertible spatial transform)
-        # trigger an unnecessary identity resample.
-        if not _all_elements_gated_out(params):
-            trace = AppliedTransform(
-                name=type(self).__name__,
-                params=params,
-                include=_copy_optional_list(self.include),
-                exclude=_copy_optional_list(self.exclude),
-            )
-            if not hasattr(batch, "applied_transforms"):
-                batch.applied_transforms = []
-            batch.applied_transforms.append(trace)
+        resolved_params = self._resolve_execution_params(
+            batch,
+            params,
+            sample_params,
+        )
+        traces = self._build_history_traces(
+            resolved_params,
+            batch.batch_size,
+        )
+        if any(trace is not None for trace in traces):
+            self._check_spatial_annotations(batch)
+        batch = self.apply_transform(batch, resolved_params)
+        batch._append_history(traces)
         result = unwrap(batch)
-        # Propagate history to outputs that can carry it
-        if (
-            hasattr(batch, "applied_transforms")
-            and not isinstance(result, (SubjectsBatch, Tensor, np.ndarray))
-            and not isinstance(result, dict)
-        ):
-            with contextlib.suppress(AttributeError):
-                result.applied_transforms = list(batch.applied_transforms)
+        self._propagate_history(batch, result)
         return result
+
+    def _should_skip(self, batch: SubjectsBatch) -> bool:
+        """Return whether batch-wide probability skips this application."""
+        return not self._per_instance_p_active(batch) and torch.rand(1).item() >= self.p
+
+    def _resolve_execution_params(
+        self,
+        batch: SubjectsBatch,
+        params: dict[str, Any] | None,
+        sample_params: bool,
+    ) -> dict[str, Any]:
+        """Sample parameters or validate an exact supplied set."""
+        if sample_params:
+            return self.make_params(batch)
+        assert params is not None
+        self._validate_batched_params(params, batch)
+        return params
+
+    @staticmethod
+    def _propagate_history(batch: SubjectsBatch, result: Any) -> None:
+        """Copy history to non-batch output types that can carry it."""
+        excluded_types = (ImagesBatch, SubjectsBatch, Tensor, np.ndarray, dict)
+        if isinstance(result, excluded_types):
+            return
+        with contextlib.suppress(AttributeError):
+            result.applied_transforms = list(batch.applied_transforms)
+
+    def _build_history_traces(
+        self,
+        params: dict[str, Any],
+        batch_size: int,
+    ) -> list[AppliedTransform | None]:
+        """Build one clean optional history trace per element."""
+        if "_batched_keys" not in params:
+            return [
+                self._make_applied_transform(_copy.deepcopy(params))
+                for _ in range(batch_size)
+            ]
+        batched_keys = _get_batched_keys(params)
+        expected_size = params.get("_batch_size")
+        if expected_size != batch_size:
+            msg = (
+                f"Parameter batch size {expected_size} does not match"
+                f" input batch size {batch_size}"
+            )
+            raise ValueError(msg)
+        keep = params.get("_keep")
+        traces: list[AppliedTransform | None] = []
+        for index in range(batch_size):
+            if keep is not None and not keep[index]:
+                traces.append(None)
+                continue
+            element_params = _slice_params(params, index, batched_keys)
+            traces.append(self._make_applied_transform(_copy.deepcopy(element_params)))
+        return traces
+
+    @staticmethod
+    def _validate_batched_params(
+        params: dict[str, Any],
+        batch: SubjectsBatch,
+    ) -> None:
+        """Validate transient per-instance bookkeeping."""
+        if not _has_batched_param_metadata(params):
+            return
+        expected_size = _get_expected_batch_size(params, batch)
+        batched_keys = _get_batched_keys(params)
+        for key in batched_keys:
+            _validate_batched_value(params, key, expected_size)
+        _validate_keep(params, expected_size)
+
+    def _make_applied_transform(
+        self,
+        params: dict[str, Any],
+    ) -> AppliedTransform:
+        """Build one history trace."""
+        return AppliedTransform(
+            name=type(self).__name__,
+            params=params,
+            include=_copy_optional_list(self.include),
+            exclude=_copy_optional_list(self.exclude),
+        )
+
+    def _check_spatial_annotations(self, data: Any) -> None:
+        """Reject spatial transforms that would leave stale annotations."""
+        if isinstance(self, SpatialTransform) and _data_has_annotations(data):
+            msg = (
+                "Spatial transforms do not yet support Points or BoundingBoxes."
+                " Remove the annotations before applying the transform, or apply"
+                " an annotation-aware spatial operation."
+            )
+            raise NotImplementedError(msg)
 
     @property
     def supports_per_instance_params(self) -> bool:
@@ -497,6 +774,7 @@ class Transform(nn.Module):
                 return data, _unwrap_subjects_batch
             case ImagesBatch():
                 sb = SubjectsBatch({"tio_default_image": data})
+                sb._set_histories(data.histories)
                 return sb, _unwrap_images_batch
             case Subject():
                 sb = SubjectsBatch.from_subjects([data])
@@ -512,6 +790,7 @@ def _wrap_single_image(img: Image, unwrap_fn: Any) -> tuple[Any, Any]:
     from ..data.batch import SubjectsBatch
 
     sub = Subject(tio_default_image=img)
+    sub.applied_transforms = list(img.applied_transforms)
     sb = SubjectsBatch.from_subjects([sub])
     return sb, unwrap_fn
 
@@ -607,7 +886,9 @@ def _unwrap_subjects_batch(batch: SubjectsBatch) -> SubjectsBatch:
 
 
 def _unwrap_images_batch(batch: SubjectsBatch) -> ImagesBatch:
-    return batch.images["tio_default_image"]
+    image_batch = batch.images["tio_default_image"]
+    image_batch._set_histories(batch.histories)
+    return image_batch
 
 
 def _unwrap_subject(batch: SubjectsBatch) -> Subject:
@@ -616,7 +897,9 @@ def _unwrap_subject(batch: SubjectsBatch) -> Subject:
 
 def _unwrap_image(batch: SubjectsBatch) -> Image:
     sub = batch.unbatch()[0]
-    return sub.tio_default_image
+    image = sub.tio_default_image
+    image.applied_transforms = list(sub.applied_transforms)
+    return image
 
 
 def _unwrap_tensor(batch: SubjectsBatch) -> Tensor:
@@ -668,9 +951,9 @@ def _unwrap_dict(batch: SubjectsBatch, keys: list[str]) -> dict[str, Any]:
 class SpatialTransform(Transform):
     """Base for transforms that modify spatial geometry.
 
-    Spatial transforms apply to all images (ScalarImage and LabelMap),
-    and also transform any Points and BoundingBoxes attached to the
-    Subject.
+    Spatial transforms apply to all images (ScalarImage and LabelMap).
+    Coordinate updates for `Points` and `BoundingBoxes` are not yet
+    supported, so annotated inputs raise before mutation.
     """
 
 
@@ -684,7 +967,9 @@ class IntensityTransform(Transform):
     def _get_images(self, batch: SubjectsBatch) -> dict[str, ImagesBatch]:
         """Filter to ScalarImage batches only, then apply include/exclude."""
         images = {
-            k: v for k, v in batch.images.items() if v._image_class is ScalarImage
+            k: v
+            for k, v in batch.images.items()
+            if issubclass(v.image_class, ScalarImage)
         }
         if self.include is not None:
             images = {k: v for k, v in images.items() if k in self.include}
