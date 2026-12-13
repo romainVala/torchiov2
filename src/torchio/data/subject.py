@@ -104,7 +104,7 @@ class Subject(Invertible):
         """Look up a named entry, or spatially slice all images.
 
         When *item* is a `str`, the corresponding data entry is
-        returned (image, points, or bounding boxes).
+        returned (image, points, bounding boxes, or metadata value).
 
         When *item* is an `int`, `slice`, or `tuple` of
         slices/ints, a **new** [`Subject`][torchio.Subject] is returned with every
@@ -129,7 +129,12 @@ class Subject(Invertible):
             >>> subject[10:20, 10:20, 10:20] # all three spatial dims
         """
         if isinstance(item, str):
-            for store in (self._images, self._points, self._bounding_boxes):
+            for store in (
+                self._images,
+                self._points,
+                self._bounding_boxes,
+                self._metadata,
+            ):
                 if item in store:
                     return store[item]
             raise KeyError(item)
@@ -143,8 +148,16 @@ class Subject(Invertible):
                 self._images,
                 self._points,
                 self._bounding_boxes,
+                self._metadata,
             )
         )
+
+    def get(self, name: str, default: Any = None) -> Any:
+        """Return the entry called *name* (data or metadata), or *default*."""
+        try:
+            return self[name]
+        except KeyError:
+            return default
 
     def __setitem__(self, name: str, value: Any) -> None:
         """Add or replace a named entry, classified as in `__init__`.

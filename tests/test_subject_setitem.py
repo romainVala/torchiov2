@@ -22,7 +22,7 @@ def test_setitem_metadata() -> None:
     subject = _subject()
     subject["groups"] = [{"a": 1}]
     assert subject.metadata["groups"] == [{"a": 1}]
-    assert "groups" not in subject
+    assert "groups" in subject
 
 
 def test_setitem_replaces_across_stores() -> None:
@@ -61,3 +61,17 @@ def test_setitem_survives_batching() -> None:
     out = tio.Noise(std=0.1)(subject)
     assert isinstance(out["seg"], tio.LabelMap)
     assert out.metadata["age"] == 40
+
+
+def test_getitem_contains_and_get_read_metadata() -> None:
+    subject = _subject()
+    subject["age"] = 45
+    assert subject["age"] == 45
+    assert "age" in subject
+    assert subject.get("age") == 45
+    assert subject.get("t1") is subject.t1
+    assert subject.get("missing") is None
+    assert subject.get("missing", 3) == 3
+    assert "missing" not in subject
+    with pytest.raises(KeyError):
+        subject["missing"]
