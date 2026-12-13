@@ -146,6 +146,62 @@ class Subject(Invertible):
             )
         )
 
+    def __setitem__(self, name: str, value: Any) -> None:
+        """Add or replace a named entry, classified as in `__init__`.
+
+        Images, points and bounding boxes go to their own store; any
+        other value is stored as metadata. A name can only live in one
+        store, so an existing entry with the same name is replaced.
+
+        Args:
+            name: Entry name.
+            value: An `Image`, `Points`, `BoundingBoxes` or metadata value.
+        """
+        if not isinstance(name, str):
+            msg = f"Entry names must be strings, got {type(name).__name__}"
+            raise TypeError(msg)
+        self._discard(name)
+        if isinstance(value, Image):
+            self._images[name] = value
+        elif isinstance(value, Points):
+            self._points[name] = value
+        elif isinstance(value, BoundingBoxes):
+            self._bounding_boxes[name] = value
+        else:
+            self._metadata[name] = value
+
+    def _discard(self, name: str) -> None:
+        for store in (
+            self._images,
+            self._points,
+            self._bounding_boxes,
+            self._metadata,
+        ):
+            store.pop(name, None)
+
+    def add_image(self, image: Image, image_name: str) -> None:
+        """Add or replace an image (v1-compatible helper).
+
+        Args:
+            image: The image to add.
+            image_name: Its name in the subject.
+        """
+        if not isinstance(image, Image):
+            msg = f"Expected an Image, got {type(image).__name__}"
+            raise TypeError(msg)
+        self[image_name] = image
+
+    def remove_image(self, image_name: str) -> None:
+        """Remove an image (v1-compatible helper).
+
+        Args:
+            image_name: Name of the image to remove.
+
+        Raises:
+            KeyError: If there is no image with this name.
+        """
+        del self._images[image_name]
+
     def __iter__(self) -> Iterator[str]:
         yield from self._images
         yield from self._points
