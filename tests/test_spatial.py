@@ -183,6 +183,36 @@ class TestResample:
             transformed.seg.affine.numpy(),
         )
 
+    def test_named_image_target_maps_other_grids_to_world(self) -> None:
+        reference = tio.ScalarImage(
+            torch.rand(1, 6, 6, 6),
+            affine=np.diag([2.0, 2.0, 2.0, 1.0]),
+        )
+        # Values equal the world coordinate along the first axis
+        shifted = np.eye(4)
+        shifted[0, 3] = 3.0
+        ramp = torch.arange(12.0).reshape(1, 12, 1, 1).expand(1, 12, 12, 12) + 3
+        moving = tio.ScalarImage(ramp.clone(), affine=shifted)
+        subject = tio.Subject(t1=reference, t2=moving)
+
+        transformed = tio.Resample("t1", default_pad_value=-1.0)(subject)
+
+        # World x of the output voxels is 0, 2, ..., 10; the input covers
+        # [2.5, 14.5), so the first two voxels are out of bounds.
+        expected = torch.tensor([-1.0, -1.0, 4.0, 6.0, 8.0, 10.0])
+        torch.testing.assert_close(transformed.t2.data[0, :, 0, 0], expected)
+
+    def test_batch_with_different_affines_raises(self) -> None:
+        shifted = np.eye(4)
+        shifted[0, 3] = 3.0
+        subjects = [
+            tio.Subject(t1=tio.ScalarImage(torch.rand(1, 6, 6, 6), affine=affine))
+            for affine in (np.eye(4), shifted)
+        ]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        with pytest.raises(RuntimeError, match="different affines"):
+            tio.Resample(2)(batch)
+
     def test_named_image_target_uses_reference_space(self) -> None:
         reference = tio.ScalarImage(
             torch.ones(1, 6, 6, 6),

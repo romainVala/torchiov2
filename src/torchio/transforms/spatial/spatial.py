@@ -1128,43 +1128,25 @@ def _apply_spatial_to_batch(
 ) -> None:
     """Apply the spatial mapping to all selected images in *batch*.
 
-    By default a single sampling grid is built from the first image's
-    geometry and reused for every image and every sample in the batch.
-    When *per_sample* is given, one grid is built per batch element so
-    each element is augmented independently. Only the interpolation mode
-    and fill value change per image type.
+    One sampling grid is built for each distinct input space (shape and
+    affine) among the selected images, so that images on different grids
+    are all mapped to the same output space. The grid is shared by every
+    sample in the batch. When *per_sample* is given, one grid is built
+    per batch element so each element is augmented independently. Only
+    the interpolation mode and fill value change per image type.
+
+    Raises:
+        RuntimeError: If the samples of the batch have different affines
+            for the same image.
     """
     if not image_names:
         return
 
     first_img_batch = batch.images[image_names[0]]
-    input_shape = _get_spatial_shape(first_img_batch)
-    input_affine = first_img_batch.affines[0]
-    output_shape = target_space[0] if target_space is not None else input_shape
-    output_affine = target_space[1] if target_space is not None else input_affine
-
-    if per_sample is None:
-        grid = _build_sampling_grid(
-            input_shape=input_shape,
-            input_affine=input_affine,
-            output_shape=output_shape,
-            output_affine=output_affine,
-            affine_matrix=affine_matrix,
-            control_points=control_points,
-            max_displacement=max_displacement,
-            affine_first=affine_first,
-            device=first_img_batch.data.device,
-        )
-    else:
-        grid = _build_grid_per_sample_checked(
-            per_sample=per_sample,
-            first_img_batch=first_img_batch,
-            input_shape=input_shape,
-            input_affine=input_affine,
-            output_shape=output_shape,
-            output_affine=output_affine,
-            affine_first=affine_first,
-        )
+    first_shape = _get_spatial_shape(first_img_batch)
+    first_affine = first_img_batch.affines[0]
+    output_shape = target_space[0] if target_space is not None else first_shape
+    output_affine = target_space[1] if target_space is not None else first_affine
 
     # Elements with no geometry and no target resampling must be exact
     # no-ops, but the batched per-sample resample computes through an
@@ -1175,22 +1157,88 @@ def _apply_spatial_to_batch(
         else []
     )
 
+    for input_shape, input_affine, names in _group_by_input_space(
+        batch,
+        image_names,
+    ):
+        img_batch = batch.images[names[0]]
+        if per_sample is None:
+            grid = _build_sampling_grid(
+                input_shape=input_shape,
+                input_affine=input_affine,
+                output_shape=output_shape,
+                output_affine=output_affine,
+                affine_matrix=affine_matrix,
+                control_points=control_points,
+                max_displacement=max_displacement,
+                affine_first=affine_first,
+                device=img_batch.data.device,
+            )
+        else:
+            grid = _build_grid_per_sample_checked(
+                per_sample=per_sample,
+                first_img_batch=img_batch,
+                input_shape=input_shape,
+                input_affine=input_affine,
+                output_shape=output_shape,
+                output_affine=output_affine,
+                affine_first=affine_first,
+            )
+        for name in names:
+            _resample_image_batch(
+                batch.images[name],
+                grid=grid,
+                per_sample=per_sample,
+                input_shape=input_shape,
+                input_affine=input_affine,
+                output_affine=output_affine,
+                image_interpolation=image_interpolation,
+                label_interpolation=label_interpolation,
+                one_hot_label_interpolation=one_hot_label_interpolation,
+                antialias=antialias,
+                default_pad_value=default_pad_value,
+                default_pad_label=default_pad_label,
+                passthrough=passthrough,
+            )
+
+
+def _group_by_input_space(
+    batch: SubjectsBatch,
+    image_names: list[str],
+) -> list[tuple[TypeThreeInts, AffineMatrix, list[str]]]:
+    """Group the selected images by input shape and affine.
+
+    Args:
+        batch: The batch being transformed.
+        image_names: Names of the selected images.
+
+    Returns:
+        One `(shape, affine, names)` tuple per distinct input space, in
+        the order of the first image of each group.
+
+    Raises:
+        RuntimeError: If the samples of the batch have different affines
+            for the same image, since a single grid is used for all of
+            them.
+    """
+    groups: dict[tuple, tuple[TypeThreeInts, AffineMatrix, list[str]]] = {}
     for name in image_names:
-        _resample_image_batch(
-            batch.images[name],
-            grid=grid,
-            per_sample=per_sample,
-            input_shape=input_shape,
-            input_affine=input_affine,
-            output_affine=output_affine,
-            image_interpolation=image_interpolation,
-            label_interpolation=label_interpolation,
-            one_hot_label_interpolation=one_hot_label_interpolation,
-            antialias=antialias,
-            default_pad_value=default_pad_value,
-            default_pad_label=default_pad_label,
-            passthrough=passthrough,
-        )
+        img_batch = batch.images[name]
+        affine = img_batch.affines[0]
+        for other in img_batch.affines[1:]:
+            if not torch.allclose(other.data, affine.data, rtol=1e-6, atol=1e-6):
+                msg = (
+                    "The samples of the batch have different affines for image"
+                    f' "{name}". Spatial transforms use one grid for the whole'
+                    " batch: apply them to each subject separately"
+                )
+                raise RuntimeError(msg)
+        shape = _get_spatial_shape(img_batch)
+        key = (shape, tuple(affine.data.flatten().tolist()))
+        if key not in groups:
+            groups[key] = (shape, affine, [])
+        groups[key][2].append(name)
+    return list(groups.values())
 
 
 def _resample_image_batch(
