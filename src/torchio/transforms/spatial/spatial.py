@@ -272,7 +272,10 @@ class Spatial(SpatialTransform):
             [Cardoso et al., MICCAI 2015](https://link.springer.com/chapter/10.1007/978-3-319-24571-3_81).
         default_pad_value: Fill rule for out-of-bounds intensity
             voxels.  `"minimum"` (default), `"mean"`, `"otsu"`,
-            or a numeric value.
+            or a numeric value. A voxel is out of bounds if its source
+            is more than half a voxel beyond the first or last voxel
+            center of the input along any axis, as in SimpleITK.
+            Sources within that half voxel use the edge values.
         default_pad_label: Numeric fill value for out-of-bounds label
             voxels.
         **kwargs: See [`Transform`][torchio.Transform].
@@ -1372,12 +1375,10 @@ def _resample_label_partial_volume(
 
     winners = sampled.argmax(dim=1)
     resampled = labels[winners]
-    # In-bounds voxels keep partition of unity (channels sum to ~1). Near the
-    # border, the channel sum equals the in-bounds fraction of the sampling
-    # neighborhood. A voxel sampled mostly (>50%) from outside the input is
-    # treated as out-of-bounds and set to default_pad_label, matching the
-    # `mask > 0.5` fill convention used for intensity images in
-    # `_sample_batch_grid_sample`.
+    # In-bounds voxels keep partition of unity (channels sum to ~1). The
+    # sampler fills voxels whose source is more than half a voxel outside
+    # the input with 0, so their channels sum to 0 and they are set to
+    # default_pad_label, as for intensity images.
     in_bounds = sampled.sum(dim=1) > 0.5
     resampled = torch.where(
         in_bounds,
@@ -1707,27 +1708,61 @@ def _sample_batch_grid_sample(
     input_5d = rearrange(data, "b c i j k -> b c k j i").float()
     # Expand grid from (1, ...) to (B, ...)
     grid_b = grid.expand(batch_size, -1, -1, -1, -1)
+    # Samples up to half a voxel outside the input use the edge value, as
+    # in SimpleITK; farther samples are filled below.
     sampled = functional.grid_sample(
         input_5d,
         grid_b,
         mode=mode,
-        padding_mode="zeros",
+        padding_mode="border",
         align_corners=True,
     )
-
-    fill_tensor = _prepare_fill_value(fill_value, input_5d)
-    if fill_tensor is not None:
-        ones = torch.ones_like(input_5d)
-        mask = functional.grid_sample(
-            ones,
-            grid_b,
-            padding_mode="zeros",
-            align_corners=True,
-        )
-        sampled = torch.where(mask > 0.5, sampled, fill_tensor)
-
     # (B, C, K, J, I) -> (B, C, I, J, K)
-    return rearrange(sampled, "b c k j i -> b c i j k").to(data.dtype)
+    sampled = rearrange(sampled, "b c k j i -> b c i j k")
+    sampled = _fill_out_of_bounds(sampled, voxel_grid, input_shape, fill_value)
+    return sampled.to(data.dtype)
+
+
+def _fill_out_of_bounds(
+    sampled: Tensor,
+    voxel_grid: Tensor,
+    input_shape: TypeThreeInts,
+    fill_value: float | Tensor,
+) -> Tensor:
+    """Set the samples taken outside the input to the fill value.
+
+    A sample is outside the input if its source coordinate is outside
+    $[-0.5, n - 0.5)$ along any axis of length $n$, that is, more than
+    half a voxel beyond the first or last voxel center. This is the
+    convention of SimpleITK, used by TorchIO v1.
+
+    Args:
+        sampled: `(B, C, I_out, J_out, K_out)` resampled tensor.
+        voxel_grid: `(I_out, J_out, K_out, 3)` shared or
+            `(B, I_out, J_out, K_out, 3)` per-sample grid in input voxel
+            coordinates.
+        input_shape: Spatial shape of the input volume `(I, J, K)`.
+        fill_value: Scalar or per-channel fill for out-of-bounds samples.
+
+    Returns:
+        The tensor with out-of-bounds samples replaced by the fill value.
+    """
+    upper = torch.as_tensor(
+        input_shape,
+        dtype=voxel_grid.dtype,
+        device=voxel_grid.device,
+    )
+    in_bounds = ((voxel_grid >= -0.5) & (voxel_grid < upper - 0.5)).all(dim=-1)
+    if in_bounds.all():
+        return sampled
+    if in_bounds.ndim == 3:
+        in_bounds = rearrange(in_bounds, "i j k -> 1 1 i j k")
+    else:
+        in_bounds = rearrange(in_bounds, "b i j k -> b 1 i j k")
+    fill_tensor = _prepare_fill_value(fill_value, sampled)
+    if fill_tensor is None:
+        fill_tensor = torch.zeros((), dtype=sampled.dtype, device=sampled.device)
+    return torch.where(in_bounds, sampled, fill_tensor)
 
 
 def _sample_batch_interpol(
@@ -1838,22 +1873,12 @@ def _sample_batch_grid_sample_per_sample(
         input_5d,
         grid,
         mode=mode,
-        padding_mode="zeros",
+        padding_mode="border",
         align_corners=True,
     )
-
-    fill_tensor = _prepare_fill_value(fill_value, input_5d)
-    if fill_tensor is not None:
-        ones = torch.ones_like(input_5d)
-        mask = functional.grid_sample(
-            ones,
-            grid,
-            padding_mode="zeros",
-            align_corners=True,
-        )
-        sampled = torch.where(mask > 0.5, sampled, fill_tensor)
-
-    return rearrange(sampled, "b c k j i -> b c i j k").to(data.dtype)
+    sampled = rearrange(sampled, "b c k j i -> b c i j k")
+    sampled = _fill_out_of_bounds(sampled, voxel_grid, input_shape, fill_value)
+    return sampled.to(data.dtype)
 
 
 def _sample_batch_interpol_per_sample(

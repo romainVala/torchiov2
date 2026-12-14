@@ -181,6 +181,97 @@ class TestResample:
         assert transformed.t1.spatial_shape == (6, 6, 6)
 
 
+def _to_sitk(image: tio.ScalarImage):
+    """Convert a single-channel image to SimpleITK (LPS convention)."""
+    import SimpleITK as sitk
+
+    array = image.data[0].permute(2, 1, 0).numpy().astype(np.float64)
+    sitk_image = sitk.GetImageFromArray(array)
+    ras_to_lps = np.diag([-1.0, -1.0, 1.0])
+    affine = image.affine.numpy()
+    matrix = ras_to_lps @ affine[:3, :3]
+    spacing = np.linalg.norm(matrix, axis=0)
+    sitk_image.SetSpacing(spacing.tolist())
+    sitk_image.SetDirection((matrix / spacing).flatten().tolist())
+    sitk_image.SetOrigin((ras_to_lps @ affine[:3, 3]).tolist())
+    return sitk_image
+
+
+class TestResampleBorder:
+    def test_constant_image_stays_constant(self) -> None:
+        subject = tio.Subject(t1=tio.ScalarImage(torch.full((1, 10, 10, 10), 100.0)))
+        transformed = tio.Resample(0.5)(subject)
+        torch.testing.assert_close(
+            transformed.t1.data,
+            torch.full_like(transformed.t1.data, 100.0),
+        )
+
+    def test_rotation_keeps_background(self) -> None:
+        ct = tio.ScalarImage(torch.full((1, 10, 10, 10), -1000.0))
+        transformed = tio.Affine(degrees=(0, 0, 45))(tio.Subject(ct=ct))
+        torch.testing.assert_close(
+            transformed.ct.data,
+            torch.full_like(transformed.ct.data, -1000.0),
+        )
+
+    @pytest.mark.parametrize("fill", [0.0, -1.0])
+    def test_far_samples_are_filled(self, fill: float) -> None:
+        subject = tio.Subject(t1=tio.ScalarImage(torch.full((1, 4, 4, 4), 100.0)))
+        transformed = tio.Affine(translation=(2.0, 0, 0), default_pad_value=fill)(
+            subject,
+        )
+        data = transformed.t1.data[0]
+        assert torch.all(data[:2] == fill) or torch.all(data[2:] == fill)
+        assert (data == 100).sum() == 2 * 4 * 4
+
+    @pytest.mark.parametrize("per_instance", [False, True])
+    def test_matches_simpleitk(self, per_instance: bool) -> None:
+        import SimpleITK as sitk
+
+        torch.manual_seed(0)
+        scaling = AffineMatrix.from_spacing((1.0, 1.5, 2.0)).numpy()
+        angle = np.deg2rad(20)
+        cos, sin = np.cos(angle), np.sin(angle)
+        oblique = np.array(
+            [[cos, -sin, 0, 0], [sin, cos, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+        )
+        moving = tio.ScalarImage(
+            torch.rand(1, 9, 8, 7) * 10,
+            affine=oblique @ scaling,
+        )
+        reference = tio.ScalarImage(
+            torch.zeros(1, 14, 13, 12),
+            affine=AffineMatrix.from_spacing((0.9, 1.1, 1.3)).numpy()
+            @ np.array(
+                [[1, 0, 0, -1.7], [0, 1, 0, -0.3], [0, 0, 1, -1.1], [0, 0, 0, 1]],
+            ),
+        )
+        subject = tio.Subject(moving=moving, reference=reference)
+        transform = tio.Resample(
+            "reference",
+            default_pad_value=-1.0,
+            include=["moving"],
+            per_instance=per_instance,
+        )
+        if per_instance:
+            batch = tio.SubjectsBatch.from_subjects([subject, subject])
+            result = transform(batch).moving.data[0, 0]
+        else:
+            result = transform(subject).moving.data[0]
+
+        expected_sitk = sitk.Resample(
+            _to_sitk(moving),
+            _to_sitk(reference),
+            sitk.Transform(),
+            sitk.sitkLinear,
+            -1.0,
+        )
+        expected = sitk.GetArrayFromImage(expected_sitk).transpose(2, 1, 0)
+        assert (expected == -1).any()
+        assert (expected != -1).any()
+        np.testing.assert_allclose(result.numpy(), expected, rtol=1e-5, atol=1e-4)
+
+
 class TestResampleTargetRange:
     """The spacing form of `target` accepts random ranges and distributions.
 
