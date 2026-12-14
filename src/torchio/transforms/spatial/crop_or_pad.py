@@ -297,10 +297,7 @@ def _crop_image_lazy(image: Image, cropping: TypeSixInts) -> Image:
 
     # Compute new affine
     affine_matrix = image.affine.data.clone()
-    start_voxel = torch.tensor(
-        [float(i0), float(j0), float(k0)],
-        dtype=torch.float64,
-    )
+    start_voxel = affine_matrix.new_tensor([float(i0), float(j0), float(k0)])
     affine_matrix[:3, 3] += affine_matrix[:3, :3] @ start_voxel
     new_affine = AffineMatrix(affine_matrix)
 

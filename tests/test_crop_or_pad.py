@@ -727,3 +727,11 @@ class TestLazyCropPadAffine:
         np.testing.assert_allclose(
             np.asarray(out.dataobj.affine)[:3, 3], [4.0, 6.0, 8.0]
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA")
+def test_crop_subject_on_cuda() -> None:
+    subject = tio.Subject(t1=tio.ScalarImage(torch.rand(1, 12, 14, 10))).to("cuda")
+    result = tio.CropOrPad((10, 16, 10))(subject)
+    assert result.t1.data.device.type == "cuda"
+    assert result.t1.spatial_shape == (10, 16, 10)
