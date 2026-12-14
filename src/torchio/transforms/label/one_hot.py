@@ -21,7 +21,8 @@ class OneHot(Transform):
     [`ScalarImage`][torchio.ScalarImage] instances are left unchanged.
 
     The inverse takes the argmax across channels, restoring the
-    original single-channel label map.
+    original single-channel label map. This includes label maps that
+    contain only background, which are encoded as a single channel.
 
     Args:
         num_classes: Total number of classes. `-1` (default) infers
@@ -91,6 +92,7 @@ class _OneHotInverse(Transform):
         for _name, img_batch in self._get_images(batch).items():
             if not img_batch.is_label:
                 continue
-            if img_batch.data.shape[1] > 1:
-                img_batch.data = img_batch.data.argmax(dim=1, keepdim=True).float()
+            # Always take the argmax: a background-only map is encoded as a
+            # single channel of ones, which must be restored as zeros.
+            img_batch.data = img_batch.data.argmax(dim=1, keepdim=True).float()
         return batch

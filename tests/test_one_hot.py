@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 import torchio as tio
@@ -36,6 +37,15 @@ class TestOneHot:
         transformed = tio.OneHot()(subject)
         restored = transformed.apply_inverse_transform()
         torch.testing.assert_close(restored.seg.data, original)
+
+    @pytest.mark.parametrize("as_batch", [False, True], ids=["subject", "batch"])
+    @pytest.mark.parametrize("num_classes", [-1, 1])
+    def test_inverse_background(self, num_classes: int, as_batch: bool) -> None:
+        subject = tio.Subject(seg=tio.LabelMap(torch.zeros(1, 3, 4, 5)))
+        data = tio.SubjectsBatch.from_subjects([subject]) if as_batch else subject
+        transformed = tio.OneHot(num_classes=num_classes)(data)
+        restored = transformed.apply_inverse_transform()
+        torch.testing.assert_close(restored.seg.data, data.seg.data)
 
     def test_leaves_scalar_images_unchanged(self) -> None:
         subject = _make_subject()
