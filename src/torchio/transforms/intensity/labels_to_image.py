@@ -36,7 +36,8 @@ class LabelsToImage(Transform):
 
     Args:
         label_key: Name of the label map to use.  If `None`, the
-            first `LabelMap` found is used.
+            first `LabelMap` selected with `include` and `exclude` is
+            used.
         image_key: Name for the generated `ScalarImage`.
         mean: Per-label mean ranges.  If `None`, each label gets a
             mean sampled from *default_mean*.
@@ -170,8 +171,8 @@ class LabelsToImage(Transform):
                 )
                 raise KeyError(msg)
             return batch.images[self.label_key]
-        # Auto-detect first LabelMap.
-        for _name, img_batch in batch.images.items():
+        # Auto-detect first selected LabelMap.
+        for _name, img_batch in self._get_images(batch).items():
             if img_batch.is_label:
                 return img_batch
         msg = "No LabelMap found in the subject"

@@ -36,6 +36,17 @@ class TestLabelsToImage:
         result = tio.LabelsToImage()(subject)
         assert "image_from_labels" in result
 
+    def test_auto_detect_respects_include(self) -> None:
+        subject = _make_subject()
+        empty = tio.LabelMap(torch.zeros_like(subject.seg.data))
+        subject = tio.Subject(empty=empty, t1=subject.t1, seg=subject.seg)
+        result = tio.LabelsToImage(
+            include=["seg"],
+            ignore_background=True,
+        )(subject)
+        foreground = subject.seg.data[0] > 0
+        assert result.image_from_labels.data[0, foreground].abs().min() > 0
+
     def test_ignore_background(self) -> None:
         subject = _make_subject()
         result = tio.LabelsToImage(

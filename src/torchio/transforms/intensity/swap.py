@@ -72,7 +72,8 @@ class Swap(IntensityTransform):
                 )
                 break
 
-        any_img = next(iter(batch.images.values()))
+        images = self._get_images(batch) or batch.images
+        any_img = next(iter(images.values()))
         spatial_shape = any_img.data.shape[2:]  # (I, J, K)
 
         n = self._resolve_n(batch)

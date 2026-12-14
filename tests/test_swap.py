@@ -45,6 +45,14 @@ class TestSwap:
         with pytest.raises(ValueError, match="cannot be larger"):
             tio.Swap(patch_size=100, num_iterations=1)(subject)
 
+    def test_shape_from_selected_images(self) -> None:
+        subject = _make_subject(with_label=False)
+        small = tio.ScalarImage(torch.rand(1, 4, 4, 4))
+        subject = tio.Subject(small=small, t1=subject.t1)
+        result = tio.Swap(patch_size=5, num_iterations=5, exclude=["small"])(subject)
+        assert torch.equal(result.small.data, small.data)
+        assert not torch.equal(result.t1.data, subject.t1.data)
+
     def test_single_iteration(self) -> None:
         subject = _make_subject(with_label=False)
         result = tio.Swap(patch_size=3, num_iterations=1)(subject)
