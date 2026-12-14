@@ -1522,10 +1522,15 @@ def _build_sampling_grid(
 
         output voxel  →  world  →  (optional inverse affine)  →  input voxel
 
-    When elastic control points are provided, the dense displacement
-    field (in mm) is converted to voxel offsets and added to the mapped
-    coordinates.  The `affine_first` flag controls whether the affine
-    mapping or the elastic displacement is applied first.
+    When elastic control points are provided, the displacement field
+    (in mm, defined over the output grid) is converted to voxel offsets
+    and added to the output coordinates.  The `affine_first` flag
+    controls whether the affine mapping or the elastic displacement is
+    applied first to the image. Since the grid pulls values from the
+    input, the operation applied first to the image is applied last to
+    the coordinates: with `affine_first=True`, a voxel at $x$ is
+    sampled at $T^{-1}(x + d(x))$; with `affine_first=False`, it is
+    sampled at $y + d(y)$, where $y = T^{-1}(x)$.
 
     Returns:
         Grid tensor with shape `(I_out, J_out, K_out, 3)` in input
@@ -1551,32 +1556,81 @@ def _build_sampling_grid(
         output_shape,
         output_spacing,
     )
-    displacement = _upsample_displacement_field(
-        control_points.to(device=device, dtype=torch.float32),
-        output_shape,
-    )
     # Convert mm displacements to voxel offsets using the spacing.
     output_spacing_t = torch.as_tensor(
         output_affine.spacing,
         dtype=torch.float32,
         device=device,
     )
-    input_spacing_t = torch.as_tensor(
-        input_affine.spacing,
-        dtype=torch.float32,
-        device=device,
-    )
 
     if affine_first:
-        # Affine first: map to input space, then add elastic offset.
-        input_voxels = _apply_voxel_mapping(output_coords, mapping)
-        input_voxels = input_voxels + displacement / input_spacing_t
-    else:
-        # Elastic first: deform in output space, then map to input.
+        # The grid pulls values from the input, so the operation applied
+        # first to the image is applied last to the output coordinates:
+        # displace the output coordinates, then map them with the inverse
+        # affine to the input.
+        displacement = _upsample_displacement_field(
+            control_points.to(device=device, dtype=torch.float32),
+            output_shape,
+        )
         deformed_output = output_coords + displacement / output_spacing_t
-        input_voxels = _apply_voxel_mapping(deformed_output, mapping)
+        return _apply_voxel_mapping(deformed_output, mapping)
 
-    return input_voxels
+    # Elastic first: apply the inverse affine within the output grid,
+    # displace the result with the field read at that location, then
+    # resample to the input grid.
+    affine_in_output = _output_to_input_voxel_matrix(
+        input_affine=output_affine,
+        output_affine=output_affine,
+        affine_matrix=affine_matrix,
+        device=device,
+    )
+    output_to_input = _output_to_input_voxel_matrix(
+        input_affine=input_affine,
+        output_affine=output_affine,
+        affine_matrix=None,
+        device=device,
+    )
+    mapped = _apply_voxel_mapping(output_coords, affine_in_output)
+    displacement = _sample_displacement_field(
+        control_points.to(device=device, dtype=torch.float32),
+        mapped,
+        output_shape,
+    )
+    deformed = mapped + displacement / output_spacing_t
+    return _apply_voxel_mapping(deformed, output_to_input)
+
+
+def _sample_displacement_field(
+    control_points: Tensor,
+    coords: Tensor,
+    output_shape: TypeThreeInts,
+) -> Tensor:
+    """Read the displacement field at arbitrary output voxel coordinates.
+
+    The dense field computed by
+    [`_upsample_displacement_field`][] is the trilinear interpolation
+    of the control points over the output grid. This function evaluates
+    that interpolation at *coords*, using the border value outside the
+    grid.
+
+    Args:
+        control_points: `(n_i, n_j, n_k, 3)` displacements in mm.
+        coords: `(I, J, K, 3)` output voxel coordinates.
+        output_shape: Spatial shape of the output grid.
+
+    Returns:
+        `(I, J, K, 3)` displacements in mm.
+    """
+    field = rearrange(control_points, "i j k d -> 1 d k j i")
+    grid = _voxel_coordinates_to_grid(coords, output_shape)
+    sampled = functional.grid_sample(
+        field,
+        grid,
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=True,
+    )
+    return rearrange(sampled, "1 d k j i -> i j k d")
 
 
 def _output_to_input_voxel_matrix(

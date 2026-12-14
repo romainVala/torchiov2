@@ -57,6 +57,11 @@ def _make_subject(
     )
 
 
+def _ramp_along_i(values: torch.Tensor) -> torch.Tensor:
+    """Broadcast per-index values along the first axis of a 5x5x5 grid."""
+    return values.reshape(5, 1, 1).expand(5, 5, 5)
+
+
 class TestSpatial:
     def test_identity(self) -> None:
         subject = _make_subject()
@@ -87,6 +92,70 @@ class TestSpatial:
         second = tio.Spatial(affine_first=False, **kwargs)(subject)
 
         assert not torch.allclose(first.t1.data, second.t1.data)
+
+    @pytest.mark.parametrize("affine_first", [True, False])
+    def test_affine_first_composition_order(self, affine_first: bool) -> None:
+        # World scaling by 2 and a displacement d(x) = 1 + 0.1 x along i
+        shape = (9, 9, 9)
+        control_points = torch.zeros(5, 5, 5, 3)
+        positions = torch.arange(5, dtype=torch.float32) * 2
+        control_points[..., 0] = _ramp_along_i(1 + 0.1 * positions)
+        grid = _build_sampling_grid(
+            input_shape=shape,
+            input_affine=AffineMatrix(),
+            output_shape=shape,
+            output_affine=AffineMatrix(),
+            affine_matrix=np.diag([2.0, 2.0, 2.0, 1.0]),
+            control_points=control_points,
+            max_displacement=(0.0, 0.0, 0.0),
+            affine_first=affine_first,
+            device=torch.device("cpu"),
+        )
+        x = torch.arange(9, dtype=torch.float32)
+        if affine_first:
+            # Sample at T^-1(x + d(x))
+            expected = (x + 1 + 0.1 * x) / 2
+        else:
+            # Sample at y + d(y), with y = T^-1(x)
+            y = x / 2
+            expected = y + 1 + 0.1 * y
+        torch.testing.assert_close(grid[:, 4, 4, 0], expected)
+        torch.testing.assert_close(grid[4, :, 4, 1], x / 2)
+
+    @pytest.mark.parametrize("affine_first", [True, False])
+    def test_affine_first_matches_sequential_transforms(
+        self,
+        affine_first: bool,
+    ) -> None:
+        # Linear interpolation is exact for a linear ramp, so applying both
+        # parts at once must match applying them one after the other.
+        i, j, k = torch.meshgrid(*(torch.arange(20.0),) * 3, indexing="ij")
+        ramp = (i + 2 * j + 3 * k).unsqueeze(0)
+        subject = tio.Subject(t1=tio.ScalarImage(ramp))
+        control_points = torch.zeros(5, 5, 5, 3)
+        control_points[1:4, 1:4, 1:4] = torch.tensor([0.8, -0.5, 0.3])
+        affine_kwargs = {
+            "scales": 1.0,
+            "degrees": (0.0, 0.0, 10.0),
+            "translation": 0.0,
+        }
+        affine = tio.Spatial(**affine_kwargs)
+        elastic = tio.Spatial(control_points=control_points)
+        both = tio.Spatial(
+            **affine_kwargs,
+            control_points=control_points,
+            affine_first=affine_first,
+        )
+        steps = [affine, elastic] if affine_first else [elastic, affine]
+        sequential = tio.Compose(steps)(subject).t1.data
+        combined = both(subject).t1.data
+        center = (slice(None), *(slice(7, 13),) * 3)
+        torch.testing.assert_close(
+            combined[center],
+            sequential[center],
+            rtol=0,
+            atol=1e-3,
+        )
 
     def test_2d_suppresses_out_of_plane(self) -> None:
         data = torch.rand(1, 8, 8, 1)
