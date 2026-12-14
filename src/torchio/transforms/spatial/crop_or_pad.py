@@ -262,6 +262,30 @@ def _get_images(
     return images
 
 
+def _spatial_shape(data: Tensor) -> TypeThreeInts:
+    """Return the last three dimensions of a tensor."""
+    return (data.shape[-3], data.shape[-2], data.shape[-1])
+
+
+def _get_reference_shape(shapes: dict[str, TypeThreeInts]) -> TypeThreeInts:
+    """Return the spatial shape shared by the selected images.
+
+    Raises:
+        RuntimeError: If the selected images have different spatial shapes.
+    """
+    names = list(shapes)
+    ref = shapes[names[0]]
+    for name in names[1:]:
+        if tuple(shapes[name]) != tuple(ref):
+            msg = (
+                f"Inconsistent spatial_shape: {names[0]}={ref},"
+                f" {name}={shapes[name]}. Use include or exclude to select"
+                " images with the same shape"
+            )
+            raise RuntimeError(msg)
+    return ref
+
+
 def _crop_image_lazy(image: Image, cropping: TypeSixInts) -> Image:
     """Crop an image lazily (data is only loaded when accessed)."""
     i0, i1, j0, j1, k0, k1 = cropping
@@ -489,8 +513,13 @@ class CropOrPad(SpatialTransform):
             return subject.tio_default_image if is_image else subject
 
         self._check_spatial_annotations(subject)
-        first_image = next(iter(subject.images.values()))
-        current_shape: TypeThreeInts = first_image.spatial_shape
+        images = _get_images(subject, self.include, self.exclude)
+        if not images:
+            return subject.tio_default_image if is_image else subject
+        current_shape = _get_reference_shape(
+            {name: image.spatial_shape for name, image in images.items()},
+        )
+        first_image = next(iter(images.values()))
         target_voxels = _to_voxels(
             self.target_shape,
             self.units,
@@ -567,15 +596,14 @@ class CropOrPad(SpatialTransform):
     # --- Standard batch path (for SubjectsBatch, Tensor, etc.) ---
 
     def make_params(self, batch: SubjectsBatch) -> dict[str, Any]:
-        first_images = next(iter(batch.images.values()))
-        spacing = first_images.affines[0].spacing
-
-        data_tensor = first_images.data
-        current_shape: TypeThreeInts = (
-            data_tensor.shape[-3],
-            data_tensor.shape[-2],
-            data_tensor.shape[-1],
+        images = self._get_images(batch)
+        if not images:
+            return {"padding": None, "cropping": None}
+        current_shape = _get_reference_shape(
+            {name: _spatial_shape(img.data) for name, img in images.items()},
         )
+        first_images = next(iter(images.values()))
+        spacing = first_images.affines[0].spacing
 
         target_voxels = _to_voxels(
             self.target_shape,

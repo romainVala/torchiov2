@@ -13,6 +13,9 @@ from ..transform import SpatialTransform
 from ._padding import PaddingMode
 from ._padding import parse_padding_mode
 from .crop_or_pad import CropOrPad
+from .crop_or_pad import _get_images
+from .crop_or_pad import _get_reference_shape
+from .crop_or_pad import _spatial_shape
 
 #: Accepted target_multiple specifications.
 #: `int` → same value for all axes.
@@ -125,7 +128,13 @@ class EnsureShapeMultiple(SpatialTransform):
         if isinstance(data, Image):
             current_shape = data.spatial_shape
         else:
-            current_shape = data.spatial_shape
+            images = _get_images(data, self.include, self.exclude)
+            if images:
+                current_shape = _get_reference_shape(
+                    {name: image.spatial_shape for name, image in images.items()},
+                )
+            else:
+                current_shape = data.spatial_shape
         target_shape = _compute_target_shape(
             current_shape,
             self.target_multiple,
@@ -144,12 +153,11 @@ class EnsureShapeMultiple(SpatialTransform):
         )
 
     def make_params(self, batch: SubjectsBatch) -> dict[str, Any]:
-        first_images = next(iter(batch.images.values()))
-        data_tensor = first_images.data
-        current_shape: TypeThreeInts = (
-            data_tensor.shape[-3],
-            data_tensor.shape[-2],
-            data_tensor.shape[-1],
+        images = self._get_images(batch)
+        if not images:
+            return {"target_shape": None}
+        current_shape = _get_reference_shape(
+            {name: _spatial_shape(img.data) for name, img in images.items()},
         )
         target_shape = _compute_target_shape(
             current_shape,
@@ -164,6 +172,8 @@ class EnsureShapeMultiple(SpatialTransform):
         params: dict[str, Any],
     ) -> SubjectsBatch:
         target_shape = params["target_shape"]
+        if target_shape is None:
+            return batch
         crop_or_pad = CropOrPad(
             target_shape=target_shape,
             padding_mode=self.padding_mode,

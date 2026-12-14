@@ -305,6 +305,28 @@ class TestAllImages:
 # ---------------------------------------------------------------------------
 
 
+class TestIncludeExclude:
+    @staticmethod
+    def _make_mixed_subject() -> tio.Subject:
+        return tio.Subject(
+            small=tio.ScalarImage(torch.rand(1, 8, 8, 8)),
+            large=tio.ScalarImage(torch.rand(1, 12, 12, 12)),
+        )
+
+    def test_include_uses_selected_image_shape(self) -> None:
+        subject = self._make_mixed_subject()
+        result = tio.CropOrPad(10, include=["large"])(subject)
+        assert result.large.spatial_shape == (10, 10, 10)
+        assert result.small.spatial_shape == (8, 8, 8)
+
+    def test_include_batch(self) -> None:
+        subjects = [self._make_mixed_subject() for _ in range(2)]
+        batch = SubjectsBatch.from_subjects(subjects)
+        result = tio.CropOrPad(10, include=["large"])(batch)
+        assert result.large.data.shape == (2, 1, 10, 10, 10)
+        assert result.small.data.shape == (2, 1, 8, 8, 8)
+
+
 class TestInvertibility:
     def test_crop_then_inverse(self) -> None:
         tensor = torch.rand(1, 20, 20, 20)

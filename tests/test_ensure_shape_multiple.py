@@ -177,6 +177,40 @@ class TestMultipleImages:
         assert result.seg.spatial_shape == (16, 16, 16)
 
 
+class TestIncludeExclude:
+    @staticmethod
+    def _make_mixed_subject() -> tio.Subject:
+        # The first image is already a multiple of 8, the second one is not
+        return tio.Subject(
+            ct=tio.ScalarImage(torch.rand(1, 16, 16, 16)),
+            mri=tio.ScalarImage(torch.rand(1, 17, 17, 17)),
+        )
+
+    def test_include_uses_selected_image_shape(self) -> None:
+        subject = self._make_mixed_subject()
+        result = tio.EnsureShapeMultiple(8, include=["mri"])(subject)
+        assert result.mri.spatial_shape == (24, 24, 24)
+        assert result.ct.spatial_shape == (16, 16, 16)
+
+    def test_exclude_uses_selected_image_shape(self) -> None:
+        subject = self._make_mixed_subject()
+        result = tio.EnsureShapeMultiple(8, exclude=["ct"])(subject)
+        assert result.mri.spatial_shape == (24, 24, 24)
+        assert result.ct.spatial_shape == (16, 16, 16)
+
+    def test_include_batch(self) -> None:
+        subjects = [self._make_mixed_subject() for _ in range(2)]
+        batch = SubjectsBatch.from_subjects(subjects)
+        result = tio.EnsureShapeMultiple(8, include=["mri"])(batch)
+        assert result.mri.data.shape == (2, 1, 24, 24, 24)
+        assert result.ct.data.shape == (2, 1, 16, 16, 16)
+
+    def test_selected_images_with_different_shapes_raise(self) -> None:
+        subject = self._make_mixed_subject()
+        with pytest.raises(RuntimeError, match="Inconsistent spatial_shape"):
+            tio.EnsureShapeMultiple(8)(subject)
+
+
 # ---------------------------------------------------------------------------
 # Probability
 # ---------------------------------------------------------------------------
