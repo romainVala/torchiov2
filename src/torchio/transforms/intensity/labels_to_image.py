@@ -6,7 +6,6 @@ from collections.abc import Sequence
 from typing import Any
 
 import torch
-from einops import rearrange
 from torch import Tensor
 
 from ...data.batch import SubjectsBatch
@@ -80,22 +79,30 @@ class LabelsToImage(Transform):
         self.ignore_background = ignore_background
 
     def make_params(self, batch: SubjectsBatch) -> dict[str, Any]:
-        """Sample per-label mean and std values (per element when batched)."""
+        """Sample per-label mean and std values (per element when batched).
+
+        The labels are read from every element of the batch. The seed of
+        the Gaussian noise is stored too, so that the generated image can
+        be replayed exactly from the parameters.
+        """
         label_batch = self._find_label_batch(batch)
-        # Discover unique labels from the first sample.
-        unique = sorted(int(v) for v in label_batch.data[0].unique().tolist())
         n = self._resolve_n(batch)
         if n is None:
+            # Shared parameters: one value per label present in any element
+            unique = sorted(int(v) for v in label_batch.data.unique().tolist())
             means, stds = self._sample_label_values(unique)
-            return {"means": means, "stds": stds}
+            return {"means": means, "stds": stds, "seed": _sample_seed()}
         means_list: list[dict[int, float]] = []
         stds_list: list[dict[int, float]] = []
-        for _ in range(n):
+        seeds: list[int] = []
+        for element in label_batch.data:
+            unique = sorted(int(v) for v in element.unique().tolist())
             means, stds = self._sample_label_values(unique)
             means_list.append(means)
             stds_list.append(stds)
-        params = {"means": means_list, "stds": stds_list}
-        self._tag_batched(params, batch, n, None, ["means", "stds"])
+            seeds.append(_sample_seed())
+        params = {"means": means_list, "stds": stds_list, "seed": seeds}
+        self._tag_batched(params, batch, n, None, ["means", "stds", "seed"])
         return params
 
     @property
@@ -138,18 +145,26 @@ class LabelsToImage(Transform):
     ) -> SubjectsBatch:
         """Generate a synthetic image and add it to the batch."""
         label_batch = self._find_label_batch(batch)
+        batch_size = label_batch.batch_size
         if self._is_per_instance_params(params):
-            generated = _generate_per_element(
-                label_batch.data,
-                params["means"],
-                params["stds"],
-            )
+            means, stds = params["means"], params["stds"]
+            seeds = params.get("seed", [None] * batch_size)
         else:
-            generated = _generate_from_labels(
-                label_batch.data,
-                params["means"],
-                params["stds"],
-            )
+            means = [params["means"]] * batch_size
+            stds = [params["stds"]] * batch_size
+            seeds = [params.get("seed")] * batch_size
+        generated = torch.stack(
+            [
+                _generate_element(element, element_means, element_stds, seed)
+                for element, element_means, element_stds, seed in zip(
+                    label_batch.data,
+                    means,
+                    stds,
+                    seeds,
+                    strict=True,
+                )
+            ],
+        )
         # Create a new image batch entry.
         from ...data.batch import ImagesBatch
 
@@ -179,112 +194,45 @@ class LabelsToImage(Transform):
         raise KeyError(msg)
 
 
-def _generate_per_element(
-    label_data: Tensor,
-    means_per_element: list[dict[int, float]],
-    stds_per_element: list[dict[int, float]],
-) -> Tensor:
-    """Generate synthetic tissue with per-element label statistics.
-
-    Args:
-        label_data: `(B, C, I, J, K)` label tensor.
-        means_per_element: One per-label mean dict per batch element.
-        stds_per_element: One per-label std dict per batch element.
-
-    Returns:
-        `(B, 1, I, J, K)` synthetic image tensor.
-    """
-    b = label_data.shape[0]
-    spatial = label_data.shape[2:]
-    result = torch.zeros(b, 1, *spatial, device=label_data.device)
-
-    for label_val in _label_values_from(means_per_element):
-        means = _broadcast_values(
-            means_per_element,
-            label_val,
-            result,
-        )
-        stds = _broadcast_values(
-            stds_per_element,
-            label_val,
-            result,
-        )
-        if _is_all_zero(means) and _is_all_zero(stds):
-            continue
-        mask = (label_data[:, 0:1] == label_val).to(dtype=result.dtype)
-        tissue = torch.randn_like(result) * stds + means
-        result += tissue * mask
-
-    return result
+def _sample_seed() -> int:
+    """Sample a seed for the Gaussian noise from the global RNG."""
+    return int(torch.randint(0, 2**31, (1,)).item())
 
 
-def _label_values_from(values_per_element: list[dict[int, float]]) -> list[int]:
-    """Get sorted label values represented by per-element dictionaries.
-
-    Args:
-        values_per_element: One value dictionary per batch element.
-
-    Returns:
-        Sorted union of labels in the dictionaries.
-    """
-    return sorted(set().union(*(values.keys() for values in values_per_element)))
-
-
-def _broadcast_values(
-    values_per_element: list[dict[int, float]],
-    label_val: int,
-    reference: Tensor,
-) -> Tensor:
-    """Convert per-element values for one label to a broadcastable tensor.
-
-    Args:
-        values_per_element: One value dictionary per batch element.
-        label_val: Label whose values are needed.
-        reference: Tensor defining device and dtype.
-
-    Returns:
-        Tensor of shape `(B, 1, 1, 1, 1)`, on the same device and dtype as
-            `reference`, broadcastable over `(B, 1, I, J, K)`.
-    """
-    values = [values.get(label_val, 0.0) for values in values_per_element]
-    tensor = torch.as_tensor(
-        values,
-        device=reference.device,
-        dtype=reference.dtype,
-    )
-    return rearrange(tensor, "b -> b 1 1 1 1")
-
-
-def _is_all_zero(values: Tensor) -> bool:
-    """Return whether all tensor entries are zero."""
-    return torch.count_nonzero(values).item() == 0
-
-
-def _generate_from_labels(
+def _generate_element(
     label_data: Tensor,
     means: dict[int, float],
     stds: dict[int, float],
+    seed: int | None,
 ) -> Tensor:
-    """Generate Gaussian tissue for each label.
+    """Generate Gaussian tissue for each label of one element.
+
+    The noise of each label is drawn in increasing label order from a
+    generator seeded with *seed*, so the result depends only on the
+    parameters of the element. Without a seed (parameters recorded
+    before the seed was added), the global RNG is used.
 
     Args:
-        label_data: `(B, C, I, J, K)` label tensor.
+        label_data: `(C, I, J, K)` label tensor.
         means: Per-label mean values.
         stds: Per-label std values.
+        seed: Seed of the Gaussian noise.
 
     Returns:
-        `(B, 1, I, J, K)` synthetic image tensor.
+        `(1, I, J, K)` synthetic image tensor.
     """
-    b = label_data.shape[0]
-    spatial = label_data.shape[2:]
-    result = torch.zeros(b, 1, *spatial, device=label_data.device)
-
-    for label_val, mean in means.items():
+    spatial = label_data.shape[1:]
+    result = torch.zeros(1, *spatial, device=label_data.device)
+    generator = None
+    if seed is not None:
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(int(seed))
+    for label_val in sorted(int(label) for label in means):
+        mean = means[label_val]
         std = stds.get(label_val, 0.0)
         if mean == 0.0 and std == 0.0:
             continue
-        mask = (label_data[:, 0:1] == label_val).float()
-        tissue = torch.randn_like(result) * std + mean
-        result += tissue * mask
-
+        mask = (label_data[0:1] == label_val).to(dtype=result.dtype)
+        noise = torch.randn(1, *spatial, generator=generator).to(result.device)
+        result += (noise * std + mean) * mask
     return result

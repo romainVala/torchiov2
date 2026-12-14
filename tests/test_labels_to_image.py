@@ -143,3 +143,56 @@ class TestLabelsToImagePerElementVectorized:
             round(result.history(i)[-1].params["means"][1], 3) for i in range(3)
         }
         assert len(label_one_means) > 1
+
+
+class TestLabelsToImageBatchLabels:
+    @staticmethod
+    def _subjects() -> list[tio.Subject]:
+        first = torch.zeros(1, 6, 6, 6)
+        first[:, :3] = 1
+        second = first.clone()
+        second[:, 4:] = 2  # label absent from the first subject
+        return [tio.Subject(seg=tio.LabelMap(data)) for data in (first, second)]
+
+    @pytest.mark.parametrize("per_instance", [True, False])
+    def test_labels_absent_from_first_sample_get_tissue(
+        self,
+        per_instance: bool,
+    ) -> None:
+        subjects = self._subjects()
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        transform = tio.LabelsToImage(
+            label_key="seg",
+            default_mean=(0.5, 0.5),
+            default_std=(0.0, 0.0),
+            per_instance=per_instance,
+        )
+        result = transform(batch).image_from_labels.data
+        region = subjects[1].seg.data[0] == 2
+        torch.testing.assert_close(
+            result[1, 0][region],
+            torch.full_like(result[1, 0][region], 0.5),
+        )
+
+    def test_replay_is_exact(self) -> None:
+        subject = self._subjects()[1]
+        transform = tio.LabelsToImage(label_key="seg")
+        result = transform(subject)
+        params = result.applied_transforms[-1].params
+        replayed = transform.apply_with_params(subject, params)
+        torch.testing.assert_close(
+            replayed.image_from_labels.data,
+            result.image_from_labels.data,
+        )
+
+    def test_replay_after_unbatch_is_exact(self) -> None:
+        subjects = self._subjects()
+        transform = tio.LabelsToImage(label_key="seg")
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        for subject, result in zip(subjects, transform(batch).unbatch(), strict=True):
+            params = result.applied_transforms[-1].params
+            replayed = transform.apply_with_params(subject, params)
+            torch.testing.assert_close(
+                replayed.image_from_labels.data,
+                result.image_from_labels.data,
+            )
