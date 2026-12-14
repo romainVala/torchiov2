@@ -72,8 +72,13 @@ class Noise(IntensityTransform):
         self.rician = rician
 
     def make_params(self, batch: SubjectsBatch) -> dict[str, Any]:
-        seed = int(torch.randint(0, 2**31, (1,)).item())
         n = self._resolve_n(batch)
+        # With per-instance parameters, one seed per element, so that the
+        # noise of each element can be replayed from its own recorded
+        # parameters after unbatching. Otherwise, the same noise is added to
+        # every element, as the other parameters are shared.
+        seeds = [int(torch.randint(0, 2**31, (1,)).item()) for _ in range(n or 1)]
+        seed: int | list[int] = seeds if n is not None else seeds[0]
         keep = self._keep_mask(batch, n)
         # Identity for a gated-out element is zero mean and zero std.
         mean = self._mask_identity(self.mean.sample_1d(n), keep, identity=0.0)
@@ -84,7 +89,7 @@ class Noise(IntensityTransform):
             "seed": seed,
             "rician": self.rician,
         }
-        self._tag_batched(params, batch, n, keep, ["mean", "std"])
+        self._tag_batched(params, batch, n, keep, ["mean", "std", "seed"])
         return params
 
     @property
@@ -105,15 +110,19 @@ class Noise(IntensityTransform):
         seed = params["seed"]
         rician = params.get("rician", False)
         keep = params.get("_keep")
-        generator = torch.Generator(device="cpu")
-        generator.manual_seed(seed)
+        seeds = seed if isinstance(seed, list) else [seed]
+        generators = []
+        for element_seed in seeds:
+            generator = torch.Generator(device="cpu")
+            generator.manual_seed(element_seed)
+            generators.append(generator)
         for _name, img_batch in self._get_images(batch).items():
             data = img_batch.data
             mean_b = _broadcast(mean, data)
             std_b = _broadcast(std, data)
-            noise = _sample_noise(data, mean_b, std_b, generator)
+            noise = _sample_noise(data, mean_b, std_b, generators)
             if rician:
-                noise_2 = _sample_noise(data, mean_b, std_b, generator)
+                noise_2 = _sample_noise(data, mean_b, std_b, generators)
                 transformed = torch.sqrt((data + noise) ** 2 + noise_2**2)
             else:
                 transformed = data + noise
@@ -167,12 +176,17 @@ def _sample_noise(
     data: Tensor,
     mean: float | Tensor,
     std: float | Tensor,
-    generator: torch.Generator,
+    generators: list[torch.Generator],
 ) -> Tensor:
     """Draw `mean + std * N(0, 1)` noise shaped like *data*.
 
     Sampling a standard normal and scaling keeps reproducibility while
-    supporting per-element `mean`/`std` via broadcasting.
+    supporting per-element `mean`/`std` via broadcasting. With one
+    generator per element, each element draws its own noise, which does not
+    depend on the other elements of the batch. With a single generator, the
+    same noise is added to every element.
     """
-    base = torch.randn(data.shape, generator=generator).to(data.device)
+    base = torch.stack(
+        [torch.randn(data.shape[1:], generator=generator) for generator in generators],
+    ).to(data.device)
     return mean + std * base

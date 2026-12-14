@@ -255,6 +255,22 @@ class TestNoisePerInstance:
         params = result.applied_transforms[-1].params
         assert isinstance(params["std"], float)
 
+    def test_per_instance_history_replays_each_element(self) -> None:
+        torch.manual_seed(0)
+        transform = tio.Noise(std=(0.5, 1.5))
+        batch = self._batch(3)
+        for subject in transform(batch).unbatch():
+            params = subject.applied_transforms[-1].params
+            original = tio.Subject(t1=tio.ScalarImage(torch.zeros(1, 8, 8, 8)))
+            replayed = transform.apply_with_params(original, params)
+            torch.testing.assert_close(replayed.t1.data, subject.t1.data)
+
+    def test_per_instance_false_adds_the_same_noise(self) -> None:
+        torch.manual_seed(0)
+        result = tio.Noise(std=0.5, per_instance=False)(self._batch(3))
+        torch.testing.assert_close(result.t1.data[1], result.t1.data[0])
+        torch.testing.assert_close(result.t1.data[2], result.t1.data[0])
+
     def test_single_subject_keeps_scalar_params(self) -> None:
         subject = tio.Subject(t1=tio.ScalarImage(torch.zeros(1, 8, 8, 8)))
         result = tio.Noise(std=(0.5, 1.5))(subject)
