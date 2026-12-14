@@ -1067,6 +1067,45 @@ class TestExports:
 
 
 class TestHighOrderInterpolation:
+    @pytest.mark.parametrize("interpolation", ["linear", "quadratic", "cubic"])
+    def test_default_pad_value_is_used(self, interpolation: str) -> None:
+        subject = tio.Subject(t1=tio.ScalarImage(torch.full((1, 10, 10, 10), 100.0)))
+        transformed = tio.Affine(
+            degrees=(0, 0, 45),
+            image_interpolation=interpolation,
+            default_pad_value=-500,
+        )(subject)
+        assert transformed.t1.data[0, 0, 0, 5].item() == -500
+
+    @pytest.mark.parametrize("interpolation", ["nearest", "cubic"])
+    def test_default_pad_label_is_used(self, interpolation: str) -> None:
+        subject = tio.Subject(seg=tio.LabelMap(torch.ones(1, 10, 10, 10)))
+        transformed = tio.Affine(
+            degrees=(0, 0, 45),
+            label_interpolation=interpolation,
+            default_pad_label=7,
+        )(subject)
+        assert transformed.seg.data[0, 0, 0, 5].item() == 7
+
+    def test_per_instance_default_pad_value_is_used(self) -> None:
+        subject = tio.Subject(t1=tio.ScalarImage(torch.full((1, 10, 10, 10), 100.0)))
+        batch = tio.SubjectsBatch.from_subjects([subject, subject])
+        transformed = tio.Affine(
+            degrees=(0, 0, 45),
+            image_interpolation="cubic",
+            default_pad_value=-500,
+            per_instance=True,
+        )(batch)
+        assert torch.all(transformed.t1.data[:, 0, 0, 0, 5] == -500)
+
+    def test_cubic_upsampling_keeps_constant_image(self) -> None:
+        subject = tio.Subject(t1=tio.ScalarImage(torch.full((1, 10, 10, 10), 100.0)))
+        transformed = tio.Resample(0.5, image_interpolation="cubic")(subject)
+        torch.testing.assert_close(
+            transformed.t1.data,
+            torch.full_like(transformed.t1.data, 100.0),
+        )
+
     def test_cubic_produces_different_result_from_linear(self) -> None:
         subject = tio.Subject(t1=tio.ScalarImage(torch.rand(1, 16, 16, 16)))
         linear = tio.Affine(

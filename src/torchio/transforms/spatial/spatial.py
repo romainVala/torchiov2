@@ -1789,9 +1789,11 @@ def _sample_batch_interpol(
         grid_b,
         interpolation=order,
         bound="dct2",
-        extrapolate=False,
+        extrapolate=True,
         prefilter=True,
     )
+    input_shape = (data.shape[-3], data.shape[-2], data.shape[-1])
+    sampled = _fill_out_of_bounds(sampled, voxel_grid, input_shape, fill_value)
     return sampled.to(data.dtype)
 
 
@@ -1896,9 +1898,11 @@ def _sample_batch_interpol_per_sample(
         voxel_grid,
         interpolation=order,
         bound="dct2",
-        extrapolate=False,
+        extrapolate=True,
         prefilter=True,
     )
+    input_shape = (data.shape[-3], data.shape[-2], data.shape[-1])
+    sampled = _fill_out_of_bounds(sampled, voxel_grid, input_shape, fill_value)
     return sampled.to(data.dtype)
 
 
