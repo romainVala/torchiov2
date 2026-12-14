@@ -109,3 +109,62 @@ def test_label_inverse_respects_image_selection(
         torch.testing.assert_close(transformed[key].data, forward[key])
         torch.testing.assert_close(restored[key].data, before)
     torch.testing.assert_close(transformed.b.data, original["b"])
+
+
+def _make_component_subject() -> tio.Subject:
+    labels = torch.zeros(1, 6, 6, 6)
+    labels[:, :3, :3, :3] = 5  # large component with interior voxels
+    labels[:, 5, 5, 5] = 5  # small isolated component
+    return tio.Subject(
+        a=tio.LabelMap(labels.clone()),
+        b=tio.LabelMap(labels.clone()),
+    )
+
+
+@pytest.mark.parametrize("as_batch", [False, True], ids=["subject", "batch"])
+@pytest.mark.parametrize(
+    "factory",
+    [
+        pytest.param(tio.SequentialLabels, id="sequential"),
+        pytest.param(tio.Contour, id="contour"),
+        pytest.param(tio.KeepLargestComponent, id="keep-largest"),
+    ],
+)
+@pytest.mark.parametrize(
+    "selection",
+    [
+        pytest.param({"include": ["a"]}, id="include"),
+        pytest.param({"exclude": ["b"]}, id="exclude"),
+    ],
+)
+def test_more_label_transforms_respect_image_selection(
+    as_batch: bool,
+    factory: Callable[..., tio.Transform],
+    selection: dict[str, list[str]],
+) -> None:
+    data = _make_input(_make_component_subject(), as_batch)
+    original = {name: image.data.clone() for name, image in data.images.items()}
+    expected = factory()(data).a.data
+
+    result = factory(**selection)(data)
+
+    assert not torch.equal(expected, original["a"])
+    torch.testing.assert_close(result.a.data, expected)
+    torch.testing.assert_close(result.b.data, original["b"])
+
+
+@pytest.mark.parametrize("selection", [{"include": ["a"]}, {"exclude": ["b"]}])
+def test_sequential_labels_inverse_respects_image_selection(
+    selection: dict[str, list[str]],
+) -> None:
+    subject = _make_component_subject()
+    # Only the inverse mapping could change this excluded label map.
+    subject.b.set_data(torch.ones_like(subject.b.data))
+    original = {key: image.data.clone() for key, image in subject.images.items()}
+
+    transformed = tio.SequentialLabels(**selection)(subject)
+    restored = transformed.apply_inverse_transform()
+
+    torch.testing.assert_close(transformed.b.data, original["b"])
+    for key, before in original.items():
+        torch.testing.assert_close(restored[key].data, before)
