@@ -311,9 +311,10 @@ def _generate_bias_field(
         device: Device to create the field on.
 
     Returns:
-        `(B, C, I, J, K)` bias field (strictly positive).
+        `(1, C, I, J, K)` bias field (strictly positive), shared by every
+        element of the batch since the parameters are shared.
     """
-    batch_size, channels = shape[0], shape[1]
+    channels = shape[1]
     spatial = shape[2:]
     # Compute the coarse field shape (at least 4 per axis for interpolation).
     small_shape = [max(round(s * scale), 4) for s in spatial]
@@ -325,7 +326,7 @@ def _generate_bias_field(
     small_field = torch.normal(
         mean=0.0,
         std=std,
-        size=(batch_size, channels, *small_shape),
+        size=(1, channels, *small_shape),
         generator=generator,
     ).to(device)
 

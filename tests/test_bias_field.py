@@ -99,15 +99,28 @@ class TestBiasFieldPerInstance:
         assert len({item["std"] for item in params}) > 1
         assert not torch.allclose(result.t1.data[0], result.t1.data[1])
 
-    def test_per_instance_false_shares_std(self) -> None:
-        # The bias field is sampled at full batch shape, so the spatial
-        # realization still varies per element; only the std is shared.
+    def test_per_instance_false_shares_field(self) -> None:
         torch.manual_seed(0)
         batch = self._batch()
         result = tio.BiasField(std=(0.3, 0.6), per_instance=False)(batch)
         params = result.applied_transforms[-1].params
         assert isinstance(params["std"], float)
         assert "_batched_keys" not in params
+        torch.testing.assert_close(result.t1.data[1], result.t1.data[0])
+
+    def test_per_instance_false_inverse_after_unbatch(self) -> None:
+        torch.manual_seed(0)
+        batch = self._batch()
+        original = batch.t1.data.clone()
+        result = tio.BiasField(std=(0.3, 0.6), per_instance=False)(batch)
+        for index, subject in enumerate(result.unbatch()):
+            restored = subject.apply_inverse_transform()
+            torch.testing.assert_close(
+                restored.t1.data,
+                original[index],
+                atol=1e-4,
+                rtol=0,
+            )
 
     def test_single_subject_keeps_scalar_params(self) -> None:
         subject = tio.Subject(t1=tio.ScalarImage(torch.rand(1, 12, 12, 12) + 0.5))
