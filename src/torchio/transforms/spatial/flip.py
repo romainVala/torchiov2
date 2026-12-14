@@ -86,6 +86,13 @@ class Flip(SpatialTransform):
         **kwargs: See [`Transform`][torchio.Transform] for additional
             keyword arguments.
 
+    Note:
+        The affine matrix is not modified: the content of the image is
+        mirrored in world space, which is the purpose of this transform
+        as an augmentation. To change the voxel order while keeping the
+        image in place in world space, use
+        [`Reorient`][torchio.Reorient] instead.
+
     Tip:
         Specifying the axes as anatomical labels is useful when the
         image orientation is not known.

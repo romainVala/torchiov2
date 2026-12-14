@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 
@@ -18,6 +19,12 @@ class TestFlip:
         result = tio.Flip(axes=0)(subject)
         expected = torch.flip(tensor, [1])
         torch.testing.assert_close(result.t1.data, expected)
+
+    def test_flip_keeps_affine(self) -> None:
+        affine = tio.AffineMatrix.from_spacing((2.0, 2.0, 2.0))
+        subject = tio.Subject(t1=tio.ScalarImage(torch.rand(1, 4, 4, 4), affine=affine))
+        result = tio.Flip(axes=0)(subject)
+        np.testing.assert_array_equal(result.t1.affine.numpy(), affine.numpy())
 
     def test_flip_single_int_axis(self) -> None:
         """axes=0 should work the same as axes=(0,)."""
