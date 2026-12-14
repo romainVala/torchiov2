@@ -20,7 +20,7 @@ class CopyAffine(SpatialTransform):
 
     Args:
         target: Name of the image whose affine will be copied to
-            all other images in the subject.
+            all other images selected with `include` and `exclude`.
         **kwargs: See [`Transform`][torchio.Transform].
 
     Examples:
@@ -41,7 +41,7 @@ class CopyAffine(SpatialTransform):
         batch: SubjectsBatch,
         params: dict[str, Any],
     ) -> SubjectsBatch:
-        """Copy the reference affine to all other images."""
+        """Copy the reference affine to the other selected images."""
         if self.target not in batch.images:
             msg = (
                 f"Reference image '{self.target}' not found. "
@@ -49,7 +49,7 @@ class CopyAffine(SpatialTransform):
             )
             raise KeyError(msg)
         ref_affines = batch.images[self.target].affines
-        for name, img_batch in batch.images.items():
+        for name, img_batch in self._get_images(batch).items():
             if name == self.target:
                 continue
             for i, affine in enumerate(img_batch.affines):
