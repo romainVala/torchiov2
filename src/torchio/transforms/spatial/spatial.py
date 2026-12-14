@@ -2167,7 +2167,12 @@ def _batch_fill_value(
     default_pad_value: TypePadValue | float,
     default_pad_label: float,
 ) -> float | Tensor:
-    """Compute a single fill value for the whole image batch."""
+    """Compute the fill value of an image batch.
+
+    Returns:
+        A float for a numeric fill or a label map, otherwise a `(B, C)`
+        tensor with the fill value of each channel of each sample.
+    """
     if img_batch.is_label:
         return float(default_pad_label)
 
@@ -2181,11 +2186,13 @@ def _batch_fill_value(
         )
         raise TypeError(msg)
 
-    # Use the first sample to compute the channel-wise fill value
-    first_tensor = img_batch.data[0]
+    # Compute the channel-wise fill value of each sample
     values = [
-        _compute_channel_pad_value(channel, default_pad_value)
-        for channel in first_tensor
+        [
+            _compute_channel_pad_value(channel, default_pad_value)
+            for channel in element
+        ]
+        for element in img_batch.data
     ]
     return torch.as_tensor(values, dtype=torch.float32)
 
@@ -2213,6 +2220,8 @@ def _prepare_fill_value(
         return fill_tensor
     if fill_tensor.ndim == 1:
         return rearrange(fill_tensor, "c -> 1 c 1 1 1")
+    if fill_tensor.ndim == 2:
+        return rearrange(fill_tensor, "b c -> b c 1 1 1")
     return fill_tensor
 
 

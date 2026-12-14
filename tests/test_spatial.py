@@ -842,6 +842,18 @@ class TestPadValue:
         transformed = transform(subject)
         assert transformed.t1.spatial_shape == subject.t1.spatial_shape
 
+    @pytest.mark.parametrize("per_instance", [True, False])
+    def test_pad_value_minimum_per_sample(self, per_instance: bool) -> None:
+        subjects = [
+            tio.Subject(t1=tio.ScalarImage(torch.full((1, 10, 10, 10), value)))
+            for value in (100.0, -50.0)
+        ]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        transform = AffineTransform(degrees=(0, 0, 45), per_instance=per_instance)
+        result = transform(batch).t1.data
+        torch.testing.assert_close(result[0], torch.full_like(result[0], 100.0))
+        torch.testing.assert_close(result[1], torch.full_like(result[1], -50.0))
+
     def test_compute_channel_pad_minimum(self) -> None:
         t = torch.arange(27, dtype=torch.float32).reshape(3, 3, 3)
         assert _compute_channel_pad_value(t, "minimum") == 0.0
