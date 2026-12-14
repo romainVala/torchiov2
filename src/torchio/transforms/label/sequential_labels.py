@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 
+from ...data.batch import ImagesBatch
 from ...data.batch import SubjectsBatch
 from ..transform import Transform
 
@@ -34,14 +35,25 @@ class SequentialLabels(Transform):
         super().__init__(**kwargs)
 
     def make_params(self, batch: SubjectsBatch) -> dict[str, Any]:
-        """Compute the remapping from the first sample's labels."""
-        remappings: dict[str, dict[int, int]] = {}
+        """Compute the remapping of each label map in each sample.
+
+        Each sample has its own set of labels, so in a batch of more than
+        one sample the remappings are stored per sample.
+        """
+        per_sample: list[dict[str, dict[int, int]]] = [
+            {} for _ in range(batch.batch_size)
+        ]
         for name, img_batch in self._get_images(batch).items():
             if not img_batch.is_label:
                 continue
-            unique = sorted(int(v) for v in img_batch.data[0].unique().tolist())
-            remappings[name] = {old: new for new, old in enumerate(unique)}
-        return {"remappings": remappings}
+            for index, sample in enumerate(img_batch.data):
+                unique = sorted(int(v) for v in sample.unique().tolist())
+                per_sample[index][name] = {old: new for new, old in enumerate(unique)}
+        if batch.batch_size == 1:
+            return {"remappings": per_sample[0]}
+        params: dict[str, Any] = {"remappings": per_sample}
+        self._tag_batched(params, batch, batch.batch_size, None, ["remappings"])
+        return params
 
     def apply_transform(
         self,
@@ -49,15 +61,8 @@ class SequentialLabels(Transform):
         params: dict[str, Any],
     ) -> SubjectsBatch:
         """Apply sequential renumbering."""
-        remappings = params["remappings"]
-        for name, img_batch in self._get_images(batch).items():
-            if name not in remappings:
-                continue
-            remapping = remappings[name]
-            data = torch.zeros_like(img_batch.data)
-            for old, new in remapping.items():
-                data[img_batch.data == old] = new
-            img_batch.data = data
+        per_sample = _remappings_per_sample(params["remappings"], batch.batch_size)
+        _apply_remappings(self._get_images(batch), per_sample, invert=False)
         return batch
 
     @property
@@ -79,7 +84,7 @@ class _SequentialLabelsInverse(Transform):
     def __init__(
         self,
         *,
-        remappings: dict[str, dict[int, int]],
+        remappings: dict[str, dict[int, int]] | list[dict[str, dict[int, int]]],
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -93,12 +98,48 @@ class _SequentialLabelsInverse(Transform):
         batch: SubjectsBatch,
         params: dict[str, Any],
     ) -> SubjectsBatch:
-        for name, img_batch in self._get_images(batch).items():
-            if name not in self._remappings:
-                continue
-            inverse = {v: k for k, v in self._remappings[name].items()}
-            data = torch.zeros_like(img_batch.data)
-            for old, new in inverse.items():
-                data[img_batch.data == old] = new
-            img_batch.data = data
+        per_sample = _remappings_per_sample(self._remappings, batch.batch_size)
+        _apply_remappings(self._get_images(batch), per_sample, invert=True)
         return batch
+
+
+def _remappings_per_sample(
+    remappings: dict[str, dict[int, int]] | list[dict[str, dict[int, int]]],
+    batch_size: int,
+) -> list[dict[str, dict[int, int]]]:
+    """Return one remapping dict per sample.
+
+    A single dict (from a single subject, or a subject sliced from a
+    batch history) is used for every sample.
+    """
+    if isinstance(remappings, dict):
+        return [remappings] * batch_size
+    if len(remappings) != batch_size:
+        msg = f"Expected remappings for {batch_size} samples, got {len(remappings)}"
+        raise ValueError(msg)
+    return remappings
+
+
+def _apply_remappings(
+    images: dict[str, ImagesBatch],
+    per_sample: list[dict[str, dict[int, int]]],
+    *,
+    invert: bool,
+) -> None:
+    """Remap the label values of each sample in place."""
+    for name, img_batch in images.items():
+        data = torch.zeros_like(img_batch.data)
+        changed = False
+        for index, remappings in enumerate(per_sample):
+            if name not in remappings:
+                data[index] = img_batch.data[index]
+                continue
+            changed = True
+            remapping = remappings[name]
+            if invert:
+                remapping = {new: old for old, new in remapping.items()}
+            sample = img_batch.data[index]
+            for old, new in remapping.items():
+                data[index][sample == old] = new
+        if changed:
+            img_batch.data = data

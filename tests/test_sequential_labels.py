@@ -51,3 +51,42 @@ class TestSequentialLabels:
         original = subject.t1.data.clone()
         result = tio.SequentialLabels()(subject)
         torch.testing.assert_close(result.t1.data, original)
+
+
+class TestSequentialLabelsBatch:
+    @staticmethod
+    def _batch() -> tio.SubjectsBatch:
+        def subject(values: list[float]) -> tio.Subject:
+            data = torch.tensor(values).reshape(1, 1, 2, 2)
+            return tio.Subject(seg=tio.LabelMap(data))
+
+        # The second subject has a label that the first one does not have
+        subjects = [subject([0, 5, 0, 5]), subject([0, 7, 9, 7])]
+        return tio.SubjectsBatch.from_subjects(subjects)
+
+    def test_uses_each_samples_own_labels(self) -> None:
+        result = tio.SequentialLabels()(self._batch())
+        assert result.seg.data[0].flatten().tolist() == [0, 1, 0, 1]
+        assert result.seg.data[1].flatten().tolist() == [0, 1, 2, 1]
+
+    def test_inverse_restores_each_sample(self) -> None:
+        batch = self._batch()
+        original = batch.seg.data.clone()
+        result = tio.SequentialLabels()(batch)
+        restored = result.apply_inverse_transform()
+        torch.testing.assert_close(restored.seg.data, original)
+
+    def test_inverse_after_unbatch(self) -> None:
+        batch = self._batch()
+        original = batch.seg.data.clone()
+        result = tio.SequentialLabels()(batch)
+        for index, subject in enumerate(result.unbatch()):
+            restored = subject.apply_inverse_transform()
+            torch.testing.assert_close(restored.seg.data, original[index])
+
+    def test_single_subject_keeps_scalar_params(self) -> None:
+        subject = tio.Subject(seg=tio.LabelMap(torch.zeros(1, 2, 2, 2)))
+        result = tio.SequentialLabels()(subject)
+        params = result.applied_transforms[-1].params
+        assert "_batched_keys" not in params
+        assert params["remappings"] == {"seg": {0: 0}}
