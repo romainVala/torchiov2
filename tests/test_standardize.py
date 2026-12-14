@@ -94,3 +94,41 @@ class TestExports:
 
     def test_znormalization_alias(self) -> None:
         assert tio.ZNormalization is tio.Standardize
+
+
+class TestStandardizeBatch:
+    @staticmethod
+    def _subjects() -> list[tio.Subject]:
+        subjects = []
+        for index in range(3):
+            data = torch.rand(1, 6, 6, 6) * (index + 1) + 10 * index
+            seg = torch.zeros(1, 6, 6, 6)
+            seg[:, index : index + 3] = 1
+            subjects.append(
+                tio.Subject(t1=tio.ScalarImage(data), seg=tio.LabelMap(seg)),
+            )
+        return subjects
+
+    @pytest.mark.parametrize("masking_method", [None, "seg"])
+    @pytest.mark.parametrize("per_instance", [True, False])
+    def test_each_sample_uses_its_own_statistics(
+        self,
+        masking_method: str | None,
+        per_instance: bool,
+    ) -> None:
+        subjects = self._subjects()
+        transform = tio.Standardize(
+            masking_method=masking_method,
+            per_instance=per_instance,
+        )
+        result = transform(tio.SubjectsBatch.from_subjects(subjects))
+        for index, subject in enumerate(subjects):
+            expected = transform(subject).t1.data
+            torch.testing.assert_close(result.t1.data[index], expected)
+
+    def test_inverse_after_unbatch(self) -> None:
+        subjects = self._subjects()
+        result = tio.Standardize()(tio.SubjectsBatch.from_subjects(subjects))
+        for subject, transformed in zip(subjects, result.unbatch(), strict=True):
+            restored = transformed.apply_inverse_transform()
+            torch.testing.assert_close(restored.t1.data, subject.t1.data)
