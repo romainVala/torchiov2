@@ -93,3 +93,22 @@ class TestBlurPerInstance:
         ]
         assert any(unchanged)
         assert not all(unchanged)
+
+
+class TestBlurSpacing:
+    def test_shared_std_uses_each_elements_spacing(self) -> None:
+        subjects = [
+            tio.Subject(
+                t1=tio.ScalarImage(
+                    torch.rand(1, 10, 10, 10),
+                    affine=tio.AffineMatrix.from_spacing((spacing, 1.0, 1.0)),
+                ),
+            )
+            for spacing in (1.0, 2.0)
+        ]
+        transform = tio.Blur(std=(1.0, 1.0), per_instance=False)
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        result = transform(batch)
+        for index, subject in enumerate(subjects):
+            expected = transform(subject).t1.data
+            torch.testing.assert_close(result.t1.data[index], expected)

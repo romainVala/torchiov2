@@ -82,20 +82,13 @@ class Blur(IntensityTransform):
         per_instance = self._is_per_instance_params(params)
         for _name, img_batch in self._get_images(batch).items():
             if per_instance:
-                img_batch.data = _blur_per_element(img_batch, params["std"])
+                stds = params["std"]
             else:
-                spacing = np.asarray(img_batch.affines[0].spacing, dtype=np.float64)
-                sigmas_vox = _sigmas_mm_to_voxels(params["std"], spacing)
-                img_batch.data = _gaussian_smooth(img_batch.data, sigmas_vox)
+                # The std is shared, but it is converted to voxels with the
+                # spacing of each element.
+                stds = [params["std"]] * img_batch.batch_size
+            img_batch.data = _blur_per_element(img_batch, stds)
         return batch
-
-
-def _sigmas_mm_to_voxels(
-    sigmas_mm: list[float],
-    spacing: np.ndarray,
-) -> list[float]:
-    """Convert per-axis sigmas from mm to voxels."""
-    return [s / sp if sp > 0 else 0.0 for s, sp in zip(sigmas_mm, spacing, strict=True)]
 
 
 def _blur_per_element(
