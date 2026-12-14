@@ -8,6 +8,7 @@ from typing import Any
 from typing import cast
 
 import torch
+from einops import rearrange
 from torch import Tensor
 
 from ...data.batch import ImagesBatch
@@ -104,12 +105,14 @@ class Normalize(IntensityTransform):
         """Sample random parameters and compute the input range.
 
         When per-instance augmentation is active, the output range is
-        sampled independently per batch element; the data-driven input
-        range stays batch-shared.
+        sampled independently per batch element. The data-driven input
+        range is always computed for each element, as for a single
+        subject.
 
         Returns:
             Dict with `out_min`, `out_max`, and either `in_min`/`in_max`
-            or `in_ranges` (per image name).
+            or `in_ranges` (per image name; in a batch of more than one
+            element, a list with one such dict per element).
         """
         n = self._resolve_n(batch)
         out_min = self.out_min.sample_1d(n)
@@ -121,26 +124,36 @@ class Normalize(IntensityTransform):
             "out_min": self._serialize_param(out_min),
             "out_max": self._serialize_param(out_max),
         }
+        batched_keys: list[str] = []
         # If explicit in_min/in_max are given, sample them directly.
         if self.in_min is not None and self.in_max is not None:
             params["in_min"] = self.in_min.sample_1d()
             params["in_max"] = self.in_max.sample_1d()
         else:
             # Otherwise, compute per-image input range from percentiles.
-            in_ranges: dict[str, tuple[float, float]] = {}
+            per_sample: list[dict[str, tuple[float, float]]] = [
+                {} for _ in range(batch.batch_size)
+            ]
             for name, img_batch in self._get_images(batch).items():
-                mask = self._get_mask(img_batch, batch)
-                in_ranges[name] = _percentile_range(
-                    img_batch.data[0],
-                    mask,
-                    pct_low,
-                    pct_high,
-                    name,
-                )
-            params["in_ranges"] = in_ranges
+                masks = self._get_mask(img_batch, batch)
+                for index, tensor in enumerate(img_batch.data):
+                    per_sample[index][name] = _percentile_range(
+                        tensor,
+                        None if masks is None else masks[index],
+                        pct_low,
+                        pct_high,
+                        name,
+                    )
+            if batch.batch_size == 1:
+                params["in_ranges"] = per_sample[0]
+            else:
+                params["in_ranges"] = per_sample
+                batched_keys.append("in_ranges")
 
         if n is not None:
-            self._tag_batched(params, batch, n, None, ["out_min", "out_max"])
+            batched_keys += ["out_min", "out_max"]
+        if batched_keys:
+            self._tag_batched(params, batch, batch.batch_size, None, batched_keys)
         return params
 
     @property
@@ -154,23 +167,26 @@ class Normalize(IntensityTransform):
     ) -> SubjectsBatch:
         """Clip and linearly rescale each selected image."""
         for name, img_batch in self._get_images(batch).items():
-            if "in_min" in params:
-                in_min = params["in_min"]
-                in_max = params["in_max"]
-            else:
-                in_ranges = params.get("in_ranges", {})
-                if name not in in_ranges:
-                    continue
-                in_min, in_max = in_ranges[name]
-
+            in_bounds = _in_min_and_max(
+                params.get("in_min"),
+                params.get("in_max"),
+                params.get("in_ranges", {}),
+                name,
+                img_batch,
+            )
+            if in_bounds is None:
+                continue
+            in_min, in_max = in_bounds
             in_range = in_max - in_min
-            if in_range == 0:
+            zero = in_range == 0
+            if zero.any():
                 warnings.warn(
                     f'Cannot rescale "{name}": input range is zero.',
                     RuntimeWarning,
                     stacklevel=2,
                 )
-                continue
+                if zero.all():
+                    continue
 
             data = img_batch.data.float()
             out_min, out_range = _out_min_and_range(
@@ -178,9 +194,11 @@ class Normalize(IntensityTransform):
                 params["out_max"],
                 data,
             )
-            data = data.clamp(in_min, in_max)
-            data = (data - in_min) / in_range * out_range + out_min
-            img_batch.data = data
+            safe_range = torch.where(zero, torch.ones_like(in_range), in_range)
+            rescaled = torch.minimum(torch.maximum(data, in_min), in_max)
+            rescaled = (rescaled - in_min) / safe_range * out_range + out_min
+            # Leave the samples with a zero input range unchanged
+            img_batch.data = torch.where(zero, data, rescaled)
 
         return batch
 
@@ -209,7 +227,9 @@ class Normalize(IntensityTransform):
         if self.masking_method is None:
             return None
         if callable(self.masking_method) and not isinstance(self.masking_method, str):
-            return self.masking_method(img_batch.data[0]).bool()
+            return torch.stack(
+                [self.masking_method(data).bool() for data in img_batch.data],
+            )
         # String key: look up a LabelMap in the batch.
         if isinstance(self.masking_method, str):
             key = self.masking_method
@@ -223,7 +243,7 @@ class Normalize(IntensityTransform):
             if not mask_batch.is_label:
                 msg = f'Masking method "{key}" must refer to a LabelMap.'
                 raise TypeError(msg)
-            return mask_batch.data[0].bool()
+            return mask_batch.data.bool()
         msg = (
             "masking_method must be None, str, or callable, got"
             f" {type(self.masking_method)}"
@@ -241,7 +261,9 @@ class _RescaleInverse(IntensityTransform):
         out_max: float | list[float],
         in_min: float | None,
         in_max: float | None,
-        in_ranges: dict[str, tuple[float, float]] | None,
+        in_ranges: dict[str, tuple[float, float]]
+        | list[dict[str, tuple[float, float]]]
+        | None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -262,19 +284,19 @@ class _RescaleInverse(IntensityTransform):
     ) -> SubjectsBatch:
         """Reverse the linear rescaling."""
         for name, img_batch in self._get_images(batch).items():
-            if self._in_min is not None and self._in_max is not None:
-                in_min = self._in_min
-                in_max = self._in_max
-            elif self._in_ranges is not None and name in self._in_ranges:
-                in_min, in_max = self._in_ranges[name]
-            else:
+            in_bounds = _in_min_and_max(
+                self._in_min,
+                self._in_max,
+                self._in_ranges or {},
+                name,
+                img_batch,
+            )
+            if in_bounds is None:
                 continue
-
+            in_min, in_max = in_bounds
             in_range = in_max - in_min
-            if in_range == 0:
-                continue
-
-            data = img_batch.data.float()
+            original = img_batch.data.float()
+            data = original
             out_min, out_range = _out_min_and_range(
                 self._out_min,
                 self._out_max,
@@ -295,9 +317,45 @@ class _RescaleInverse(IntensityTransform):
                 )
                 reversed_data = (data - out_min_t) / safe_range * in_range + in_min
                 data = torch.where(zero, data, reversed_data)
-            img_batch.data = data
+            # Samples with a zero input range were left unchanged
+            img_batch.data = torch.where(in_range == 0, original, data)
 
         return batch
+
+
+def _in_min_and_max(
+    in_min: float | None,
+    in_max: float | None,
+    in_ranges: dict[str, tuple[float, float]] | list[dict[str, tuple[float, float]]],
+    name: str,
+    img_batch: ImagesBatch,
+) -> tuple[Tensor, Tensor] | None:
+    """Resolve the input range of an image as `(B, 1, 1, 1, 1)` tensors.
+
+    Args:
+        in_min: Explicit input minimum shared by every element, or `None`.
+        in_max: Explicit input maximum shared by every element, or `None`.
+        in_ranges: Data-driven `(in_min, in_max)` per image name, shared by
+            every element or one dict per element.
+        name: Name of the image.
+        img_batch: The image batch, used for the batch size and device.
+
+    Returns:
+        The `(in_min, in_max)` pair, or `None` if the image has no range.
+    """
+    batch_size = img_batch.batch_size
+    if in_min is not None and in_max is not None:
+        values = [(in_min, in_max)] * batch_size
+    else:
+        per_sample = in_ranges if isinstance(in_ranges, list) else [in_ranges]
+        if any(name not in sample for sample in per_sample):
+            return None
+        values = [sample[name] for sample in per_sample]
+        if len(values) == 1:
+            values = values * batch_size
+    tensor = torch.tensor(values, dtype=torch.float32, device=img_batch.data.device)
+    tensor = rearrange(tensor, "b two -> two b 1 1 1 1")
+    return tensor[0], tensor[1]
 
 
 def _out_min_and_range(
@@ -339,7 +397,7 @@ def _percentile_range(
     """Compute the input range from percentiles of (masked) data.
 
     Args:
-        tensor: `(C, I, J, K)` image tensor (first sample).
+        tensor: `(C, I, J, K)` image tensor of one sample.
         mask: Optional boolean mask with compatible shape, or `None`.
         pct_low: Lower percentile (0-100).
         pct_high: Upper percentile (0-100).

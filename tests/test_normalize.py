@@ -296,8 +296,51 @@ class TestNormalizePerInstance:
             per_instance=False,
         )
         result = transform(batch)
-        params = result.applied_transforms[-1].params
-        assert isinstance(params["out_min"], float)
+        # The input ranges are measured on each element, so the histories
+        # differ, but the sampled output range is shared.
+        out_mins = [history[-1].params["out_min"] for history in result.histories]
+        assert all(isinstance(value, float) for value in out_mins)
+        assert len(set(out_mins)) == 1
+
+    @pytest.mark.parametrize("masking_method", [None, "seg"])
+    @pytest.mark.parametrize("per_instance", [True, False])
+    def test_each_element_uses_its_own_input_range(
+        self,
+        masking_method: str | None,
+        per_instance: bool,
+    ) -> None:
+        subjects = []
+        for index in range(3):
+            seg = torch.zeros(1, 8, 8, 8)
+            seg[:, index : index + 4] = 1
+            subjects.append(
+                tio.Subject(
+                    t1=tio.ScalarImage(torch.rand(1, 8, 8, 8) * (index + 1) * 50),
+                    seg=tio.LabelMap(seg),
+                ),
+            )
+        transform = tio.Normalize(
+            percentile_low=5,
+            percentile_high=95,
+            masking_method=masking_method,
+            per_instance=per_instance,
+        )
+        result = transform(tio.SubjectsBatch.from_subjects(subjects))
+        for index, subject in enumerate(subjects):
+            expected = transform(subject).t1.data
+            torch.testing.assert_close(result.t1.data[index], expected)
+        for subject, transformed in zip(subjects, result.unbatch(), strict=True):
+            restored = transformed.apply_inverse_transform()
+            low, high = transformed.applied_transforms[-1].params["in_ranges"]["t1"]
+            # Values outside the input range were clipped
+            data = subject.t1.data
+            inside = (data >= low) & (data <= high)
+            torch.testing.assert_close(
+                restored.t1.data[inside],
+                data[inside],
+                rtol=1e-4,
+                atol=1e-3,
+            )
 
     def test_single_subject_keeps_scalar_params(self) -> None:
         subject = tio.Subject(t1=tio.ScalarImage(torch.rand(1, 8, 8, 8) * 100))
