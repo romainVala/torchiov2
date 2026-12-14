@@ -46,3 +46,32 @@ class TestMask:
         result = tio.Mask(masking_method="seg", outside_value=-1)(subject)
         outside = subject.seg.data == 0
         assert (result.t1.data[outside.expand_as(result.t1.data)] == -1).all()
+
+
+class TestMaskBatch:
+    @staticmethod
+    def _batch() -> tio.SubjectsBatch:
+        subjects = []
+        for index in range(2):
+            seg = torch.zeros(1, 4, 4, 4)
+            seg[:, index] = 1  # each element has its own mask
+            subjects.append(
+                tio.Subject(
+                    t1=tio.ScalarImage(torch.ones(1, 4, 4, 4)),
+                    seg=tio.LabelMap(seg),
+                ),
+            )
+        return tio.SubjectsBatch.from_subjects(subjects)
+
+    def test_label_mask_per_element(self) -> None:
+        batch = self._batch()
+        result = tio.Mask(masking_method="seg")(batch)
+        expected = batch.seg.data.float()
+        torch.testing.assert_close(result.t1.data, expected)
+
+    def test_callable_mask_per_element(self) -> None:
+        batch = self._batch()
+        batch.t1.data[1, :, 0] = 0
+        result = tio.Mask(masking_method=lambda x: x > 0, outside_value=-1)(batch)
+        assert (result.t1.data[0] == 1).all()
+        assert (result.t1.data[1, :, 0] == -1).all()

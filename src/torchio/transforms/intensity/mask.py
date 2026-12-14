@@ -71,9 +71,11 @@ class Mask(IntensityTransform):
 
     def _resolve_mask(self, batch: SubjectsBatch) -> Tensor:
         """Build a boolean mask from the masking method."""
+        # The mask is computed for each element of the batch
         if callable(self.masking_method) and not isinstance(self.masking_method, str):
             first_img = next(iter(self._get_images(batch).values()))
-            return self.masking_method(first_img.data[0]).bool()
+            masks = [self.masking_method(element).bool() for element in first_img.data]
+            return torch.stack(masks)
 
         if isinstance(self.masking_method, str):
             key = self.masking_method
@@ -87,7 +89,7 @@ class Mask(IntensityTransform):
             if not mask_batch.is_label:
                 msg = f'Masking method "{key}" must refer to a LabelMap.'
                 raise TypeError(msg)
-            mask_data = mask_batch.data[0]
+            mask_data = mask_batch.data
             if self.labels is not None:
                 mask = torch.zeros_like(mask_data, dtype=torch.bool)
                 for label in self.labels:
