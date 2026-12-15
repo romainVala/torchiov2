@@ -171,6 +171,27 @@ class TestSpatial:
 
 
 class TestResample:
+    @pytest.mark.parametrize("antialias", [False, True])
+    def test_multichannel_label_out_of_bounds_is_background(
+        self,
+        antialias: bool,
+    ) -> None:
+        one_hot = torch.stack([torch.zeros(16, 16, 16), torch.ones(16, 16, 16)])
+        image = tio.LabelMap(one_hot, affine=np.diag([0.25, 0.25, 0.25, 1]))
+        # Target grid of 1 mm extending one voxel beyond the input
+        target_affine = np.eye(4)
+        target_affine[:3, 3] = 0.375 - 1
+        transform = tio.Resample(
+            ((6, 6, 6), target_affine),
+            label_interpolation="label",
+            antialias=antialias,
+        )
+        result = transform(image).data
+        torch.testing.assert_close(result.sum(0), torch.ones(6, 6, 6))
+        assert result[1, 0, 0, 0] == 0
+        assert result[0, 0, 0, 0] == 1
+        torch.testing.assert_close(result[1, 1:5, 1:5, 1:5], torch.ones(4, 4, 4))
+
     @pytest.mark.parametrize(
         ("size", "spacing", "target", "expected"),
         [

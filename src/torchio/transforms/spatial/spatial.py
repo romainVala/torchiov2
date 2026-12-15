@@ -15,6 +15,7 @@ serialization for history replay, and parameter parsing/validation.
 from __future__ import annotations
 
 import warnings
+from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Number
@@ -1355,10 +1356,11 @@ def _resample_label_partial_volume(
 
     Multi-channel inputs (`C > 1`, an already one-hot or probabilistic map)
     take a different path: their channels are resampled with
-    *one_hot_label_interpolation* **without** re-encoding or an argmax,
-    out-of-bounds voxels are filled with `0` (*default_pad_label* is **not**
-    applied), and the partial-volume result is returned as floating point so
-    the interpolated fractions are not truncated.
+    *one_hot_label_interpolation* **without** re-encoding or an argmax, and
+    the partial-volume result is returned as floating point so the
+    interpolated fractions are not truncated. Out-of-bounds voxels get `1`
+    in the channel whose index is *default_pad_label* (the background, `0`
+    by default) and `0` in the others, so the channels still sum to one.
 
     Args:
         data: `(B, C, I, J, K)` label batch. When `C == 1` the full one-hot
@@ -1378,9 +1380,10 @@ def _resample_label_partial_volume(
             `(B, I_out, J_out, K_out, 3)` and each element is resampled with
             its own coordinates (per-instance augmentation); otherwise a
             single shared grid is used.
-        default_pad_label: Value assigned to out-of-bounds voxels. Only
-            applied for single-channel (`C == 1`) inputs; multi-channel
-            inputs use `0` for out-of-bounds.
+        default_pad_label: Value assigned to out-of-bounds voxels for
+            single-channel (`C == 1`) inputs. For multi-channel inputs, the
+            index of the channel set to `1` out of bounds; if it is not a
+            valid channel index, every channel is `0` out of bounds.
 
     Returns:
         Resampled `(B, 1, I_out, J_out, K_out)` label batch with the input
@@ -1400,6 +1403,13 @@ def _resample_label_partial_volume(
             input_shape=input_shape,
             interpolation=one_hot_label_interpolation,
             fill_value=0.0,
+        )
+        sampled = _fill_background_channel(
+            sampled,
+            grid,
+            input_shape=input_shape,
+            sampler=sampler,
+            default_pad_label=default_pad_label,
         )
         if data.dtype.is_floating_point:
             return sampled.to(data.dtype)
@@ -1435,6 +1445,45 @@ def _resample_label_partial_volume(
     )
     out = rearrange(resampled, "b i j k -> b 1 i j k")
     return out.to(data.dtype)
+
+
+def _fill_background_channel(
+    sampled: Tensor,
+    grid: Tensor,
+    *,
+    input_shape: TypeThreeInts,
+    sampler: Callable[..., Tensor],
+    default_pad_label: float,
+) -> Tensor:
+    """Set the background channel to one in out-of-bounds voxels.
+
+    Args:
+        sampled: `(B, C, I, J, K)` resampled multi-channel label batch, whose
+            out-of-bounds voxels are zero in every channel.
+        grid: The sampling grid used for *sampled*.
+        input_shape: Spatial shape of the input volume.
+        sampler: The sampling function used for *sampled*.
+        default_pad_label: Index of the background channel.
+
+    Returns:
+        The batch with the background channel set to one out of bounds, or
+        *sampled* unchanged if *default_pad_label* is not a channel index.
+    """
+    channel = int(default_pad_label)
+    if channel != default_pad_label or not 0 <= channel < sampled.shape[1]:
+        return sampled
+    # Resampling a constant volume gives 1 inside and 0 out of bounds
+    ones = sampled.new_ones(sampled.shape[0], 1, *input_shape)
+    inside = sampler(
+        ones,
+        grid,
+        input_shape=input_shape,
+        interpolation="nearest",
+        fill_value=0.0,
+    )
+    sampled = sampled.clone()
+    sampled[:, channel : channel + 1] += 1 - inside
+    return sampled
 
 
 def _resolve_target_space(
