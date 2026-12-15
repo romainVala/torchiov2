@@ -1517,6 +1517,9 @@ def _resolve_target_spacing(
     return _parse_spacing(sampled)
 
 
+_SHAPE_RELATIVE_TOLERANCE = 1e-6
+
+
 def _compute_new_shape_affine(
     shape: TypeThreeInts,
     affine: AffineMatrix,
@@ -1531,7 +1534,10 @@ def _compute_new_shape_affine(
     new_spacing = np.asarray(spacing, dtype=np.float64)
     old_shape = np.asarray(shape, dtype=np.float64)
 
-    new_shape = np.floor(old_shape * old_spacing / new_spacing)
+    # The relative tolerance keeps rounding errors of the affine (e.g. a
+    # spacing of 0.2499999961 instead of 0.25) from losing a voxel
+    ratio = old_shape * old_spacing / new_spacing
+    new_shape = np.floor(ratio * (1 + _SHAPE_RELATIVE_TOLERANCE))
     new_shape[old_shape == 1] = 1
 
     # Keep the physical center of the volume fixed when changing spacing.
@@ -2188,10 +2194,7 @@ def _batch_fill_value(
 
     # Compute the channel-wise fill value of each sample
     values = [
-        [
-            _compute_channel_pad_value(channel, default_pad_value)
-            for channel in element
-        ]
+        [_compute_channel_pad_value(channel, default_pad_value) for channel in element]
         for element in img_batch.data
     ]
     return torch.as_tensor(values, dtype=torch.float32)

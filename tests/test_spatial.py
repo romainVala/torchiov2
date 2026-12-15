@@ -171,6 +171,26 @@ class TestSpatial:
 
 
 class TestResample:
+    @pytest.mark.parametrize(
+        ("size", "spacing", "target", "expected"),
+        [
+            (1068, 0.25 * (1 - 1.6e-8), 0.5, 534),
+            (10, 0.99999998, 0.25, 40),
+            (10, 1.0, 3.0, 3),
+        ],
+    )
+    def test_shape_tolerates_rounding_of_spacing(
+        self,
+        size: int,
+        spacing: float,
+        target: float,
+        expected: int,
+    ) -> None:
+        affine = np.diag([spacing, 1.0, 1.0, 1.0])
+        image = tio.ScalarImage(torch.zeros(1, size, 2, 2), affine=affine)
+        result = tio.Resample((target, 1.0, 1.0))(image)
+        assert result.spatial_shape[0] == expected
+
     def test_spacing_target_changes_shape_and_affine(self) -> None:
         subject = _make_subject(shape=(12, 12, 12), spacing=(1.0, 1.0, 1.0))
         transformed = tio.Resample(2)(subject)
