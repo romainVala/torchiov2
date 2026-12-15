@@ -185,6 +185,7 @@ class Image(Invertible):
         bounding_boxes: dict[str, BoundingBoxes] | None = None,
         **kwargs: Any,
     ):
+        _check_removed_arguments(kwargs)
         # Common state shared by all source types.
         self._reader = reader or default_reader
         self._reader_kwargs: dict[str, Any] = dict(reader_kwargs or {})
@@ -1272,3 +1273,22 @@ class LabelMap(Image):
         >>> label = tio.LabelMap("seg.nii.gz")
         >>> label = tio.LabelMap(torch.randint(0, 5, (1, 256, 256, 176)))
     """
+
+
+def _check_removed_arguments(kwargs: dict[str, Any]) -> None:
+    """Reject the TorchIO 1 `path` and `tensor` keyword arguments.
+
+    Any other keyword argument is stored as metadata, so these would
+    otherwise silently create an image without data.
+
+    Raises:
+        TypeError: If `path` or `tensor` is passed as a keyword argument.
+    """
+    removed = [name for name in ("path", "tensor") if name in kwargs]
+    if removed:
+        msg = (
+            f"Image() got the keyword argument(s) {removed}, removed in"
+            " TorchIO 2. Pass the path or tensor as the first positional"
+            " argument instead, e.g. tio.ScalarImage(tensor)"
+        )
+        raise TypeError(msg)

@@ -133,6 +133,17 @@ class TestImageCreationFromTensor:
         assert image.is_loaded
 
 
+class TestRemovedArguments:
+    @pytest.mark.parametrize("name", ["tensor", "path"])
+    def test_v1_keyword_raises(self, name: str) -> None:
+        with pytest.raises(TypeError, match="first positional argument"):
+            LabelMap(**{name: torch.zeros(1, 4, 4, 4)})
+
+    def test_other_keywords_are_metadata(self) -> None:
+        image = ScalarImage(torch.zeros(1, 2, 2, 2), delay=3)
+        assert image.delay == 3
+
+
 class TestImageProperties:
     @pytest.fixture
     def image(self) -> ScalarImage:

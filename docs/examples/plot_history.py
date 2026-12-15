@@ -55,7 +55,7 @@ pprint.pprint(batch[tio.HISTORY])
 for i in range(batch_size):
     tensor = batch["t1"][tio.DATA][i]
     affine = batch["t1"][tio.AFFINE][i]
-    image = tio.ScalarImage(tensor=tensor, affine=affine)
+    image = tio.ScalarImage(tensor, affine=affine)
     image.plot(show=False)
     history = batch[tio.HISTORY][i]
     title = ", ".join(t.name for t in history)

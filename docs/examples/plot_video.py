@@ -54,7 +54,7 @@ def plot_gif(image):
 array, delay = read_clip("nBTu3oi.gif")
 plt.imshow(array[..., 0].transpose(1, 2, 0))
 plt.plot()
-image = tio.ScalarImage(tensor=array, delay=delay)
+image = tio.ScalarImage(array, delay=delay)
 original_animation = plot_gif(image)
 
 transform = tio.Compose(

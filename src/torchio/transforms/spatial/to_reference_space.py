@@ -35,7 +35,7 @@ class ToReferenceSpace(SpatialTransform):
     Examples:
         >>> import torch
         >>> import torchio as tio
-        >>> reference = tio.ScalarImage(tensor=torch.rand(1, 64, 64, 64))
+        >>> reference = tio.ScalarImage(torch.rand(1, 64, 64, 64))
         >>> # A network embedding loses spatial metadata:
         >>> embedding = torch.rand(8, 16, 16, 16)
         >>> image = tio.ToReferenceSpace.from_tensor(embedding, reference)
