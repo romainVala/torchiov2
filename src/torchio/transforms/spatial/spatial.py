@@ -1369,8 +1369,9 @@ def _apply_box_weights(
 ) -> Tensor:
     """Apply per-axis weight matrices to a `(B, C, I, J, K)` tensor.
 
-    The first two axes are reduced on slabs along the last axis, so only
-    one slab at a time is converted to floating point.
+    The output is computed on slabs along the first spatial axis: each
+    slab of output planes reads only the input planes it overlaps, so
+    memory holds the input, the output and one slab.
 
     Args:
         data: `(B, C, I, J, K)` tensor.
@@ -1385,15 +1386,37 @@ def _apply_box_weights(
         to_float = Tensor.float
     weights_i, weights_j, weights_k = weights
     batch_size, channels, size_i, size_j, size_k = data.shape
-    slab_size = max(1, _BOX_SLAB_ELEMENTS // (batch_size * channels * size_i * size_j))
-    slabs = []
-    for start in range(0, size_k, slab_size):
-        slab = to_float(data[..., start : start + slab_size])
-        slab = einsum(slab, weights_i, "b c i j k, o i -> b c o j k")
+    output = torch.empty(
+        batch_size,
+        channels,
+        weights_i.shape[0],
+        weights_j.shape[0],
+        weights_k.shape[0],
+        dtype=weights_i.dtype,
+        device=data.device,
+    )
+    plane_size = batch_size * channels * size_j * size_k
+    input_planes = max(1, _BOX_SLAB_ELEMENTS // plane_size)
+    planes_per_output = max(1.0, size_i / max(1, weights_i.shape[0]))
+    step = max(1, int(input_planes / planes_per_output))
+    columns = torch.arange(size_i, device=data.device)
+    for start in range(0, weights_i.shape[0], step):
+        rows = weights_i[start : start + step]
+        used = columns[(rows != 0).any(dim=0)]
+        if used.numel() == 0:
+            output[:, :, start : start + step] = 0
+            continue
+        first, last = int(used[0]), int(used[-1]) + 1
+        slab = to_float(data[:, :, first:last])
+        # A matrix product on the last axis avoids a permuted copy
+        slab = slab @ weights_k.T
         slab = einsum(slab, weights_j, "b c i j k, o j -> b c i o k")
-        slabs.append(slab)
-    reduced = torch.cat(slabs, dim=-1)
-    return einsum(reduced, weights_k, "b c i j k, o k -> b c i j o")
+        output[:, :, start : start + step] = einsum(
+            slab,
+            rows[:, first:last],
+            "b c i j k, o i -> b c o j k",
+        )
+    return output
 
 
 _BOX_SLAB_ELEMENTS = 2**25
@@ -1445,6 +1468,20 @@ def _resample_image_batch_box(
     img_batch.affines[:] = [output_affine.clone() for _ in img_batch.affines]
 
 
+def _unique_by_slabs(data: Tensor, extra: Tensor) -> Tensor:
+    """Return the sorted unique values of *data* and *extra*.
+
+    The values are collected on slabs along the last axis, since
+    `torch.unique` on a large volume needs several times its memory.
+    """
+    size_k = data.shape[-1]
+    slab_size = max(1, _BOX_SLAB_ELEMENTS // max(1, data[..., :1].numel()))
+    values = [extra]
+    for start in range(0, size_k, slab_size):
+        values.append(torch.unique(data[..., start : start + slab_size]))
+    return torch.unique(torch.cat(values))
+
+
 def _box_label_argmax(
     data: Tensor,
     weights: list[Tensor],
@@ -1470,7 +1507,7 @@ def _box_label_argmax(
         `(B, 1, I', J', K')` label batch with the input dtype.
     """
     pad = torch.tensor(default_pad_label, dtype=data.dtype, device=data.device)
-    labels = torch.unique(torch.cat([torch.unique(data), pad.reshape(1)]))
+    labels = _unique_by_slabs(data, extra=pad.reshape(1))
     best_volume = None
     best_label = None
     for label in labels:
