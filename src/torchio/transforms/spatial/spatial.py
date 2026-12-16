@@ -30,6 +30,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 import torch.nn.functional as functional
+from einops import einsum
 from einops import rearrange
 from torch import Tensor
 from torch.distributions import Distribution
@@ -119,12 +120,14 @@ TypeLabelInterpolation: TypeAlias = TypeImageInterpolation | Literal["label"]
 #: internal helpers that handle both image and label interpolation.
 TypeInterpolation: TypeAlias = TypeLabelInterpolation
 TypeCenter: TypeAlias = Literal["image", "origin"]
+TypeAntialias: TypeAlias = bool | Literal["gaussian", "box"]
 TypePadValue: TypeAlias = Literal["minimum", "mean", "otsu"]
 
 #: Partial-volume label interpolation mode. Only valid for label maps: the map
 #: is one-hot encoded, each channel is resampled linearly, and the per-voxel
 #: argmax recovers the discrete labels (see `_resample_label_partial_volume`).
 LABEL_INTERPOLATION = "label"
+BOX_ANTIALIAS = "box"
 
 _SUPPORTED_INTERPOLATIONS = (
     "nearest",
@@ -265,12 +268,26 @@ class Spatial(SpatialTransform):
             `"label"`.  Defaults to `"linear"`.  Higher-order modes give
             smoother label boundaries, which is particularly useful when
             upsampling.  Ignored unless `label_interpolation="label"`.
-        antialias: If `True`, apply Gaussian smoothing before
-            downsampling intensity images.  Label maps are smoothed only
-            when `label_interpolation="label"` (the one-hot channels are
-            blurred before downsampling); otherwise they are left
-            untouched.  The standard deviations follow
+        antialias: Filter applied when downsampling. `False` (default)
+            samples the input at the output voxel centers only, so with a
+            factor larger than 2 some input voxels are ignored. `True` or
+            `"gaussian"` applies Gaussian smoothing before downsampling,
+            with the standard deviations of
             [Cardoso et al., MICCAI 2015](https://link.springer.com/chapter/10.1007/978-3-319-24571-3_81).
+            `"box"` computes each output voxel as the mean of the input
+            over its footprint, weighting each input voxel by the fraction
+            of the output voxel it overlaps. It is exact for any factor,
+            integer or not, so with `label_interpolation="label"` the
+            output channels are the exact partial volumes of each label.
+            Axes that are not downsampled are interpolated linearly.
+            `"box"` requires the output axes to be aligned with the input
+            axes (no rotation, shear or elastic deformation), as with
+            [`Resample`][torchio.Resample] to a spacing. Output voxels
+            partly outside the input get the fill value (or the
+            background, see *default_pad_label*) for the missing part.
+            In every mode, label maps are filtered only when
+            `label_interpolation="label"`; otherwise they are left
+            untouched.
         default_pad_value: Fill rule for out-of-bounds intensity
             voxels.  `"minimum"` (default), `"mean"`, `"otsu"`,
             or a numeric value. A voxel is out of bounds if its source
@@ -324,7 +341,7 @@ class Spatial(SpatialTransform):
         image_interpolation: TypeImageInterpolation | int = "linear",
         label_interpolation: TypeLabelInterpolation | int = "nearest",
         one_hot_label_interpolation: TypeImageInterpolation | int = "linear",
-        antialias: bool = False,
+        antialias: TypeAntialias = False,
         default_pad_value: TypePadValue | float = "minimum",
         default_pad_label: int | float = 0,
         **kwargs: Any,
@@ -364,7 +381,7 @@ class Spatial(SpatialTransform):
         self.one_hot_label_interpolation = _parse_one_hot_label_interpolation(
             one_hot_label_interpolation,
         )
-        self.antialias = antialias
+        self.antialias = _parse_antialias(antialias)
         self.default_pad_value = _parse_default_pad_value(default_pad_value)
         if not isinstance(default_pad_label, Number):
             msg = f"default_pad_label must be numeric, got {type(default_pad_label)}"
@@ -785,6 +802,12 @@ class Resample(Spatial):
         ...     label_interpolation="label",
         ...     antialias=True,
         ... )
+        >>> # Exact partial volumes, for any downsampling factor
+        >>> transform = tio.Resample(
+        ...     0.9,
+        ...     label_interpolation="label",
+        ...     antialias="box",
+        ... )
     """
 
     def __init__(
@@ -793,7 +816,7 @@ class Resample(Spatial):
         image_interpolation: TypeImageInterpolation | int = "linear",
         label_interpolation: TypeLabelInterpolation | int = "nearest",
         one_hot_label_interpolation: TypeImageInterpolation | int = "linear",
-        antialias: bool = False,
+        antialias: TypeAntialias = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -1122,7 +1145,7 @@ def _apply_spatial_to_batch(
     image_interpolation: TypeImageInterpolation,
     label_interpolation: TypeLabelInterpolation,
     one_hot_label_interpolation: TypeImageInterpolation = "linear",
-    antialias: bool,
+    antialias: TypeAntialias,
     default_pad_value: TypePadValue | float,
     default_pad_label: float,
     per_sample: _PerSampleGrids | None = None,
@@ -1158,10 +1181,44 @@ def _apply_spatial_to_batch(
         else []
     )
 
-    for input_shape, input_affine, names in _group_by_input_space(
-        batch,
-        image_names,
-    ):
+    groups = _group_by_input_space(batch, image_names)
+    box = antialias == BOX_ANTIALIAS
+    gaussian = antialias is True or antialias == "gaussian"
+
+    for input_shape, input_affine, group_names in groups:
+        names = group_names
+        if box:
+            weights = _box_weights_for_space(
+                input_shape=input_shape,
+                input_affine=input_affine,
+                output_shape=output_shape,
+                output_affine=output_affine,
+                affine_matrix=affine_matrix,
+                control_points=control_points,
+                per_sample=per_sample,
+            )
+            # Scalar images and "label"-mode label maps use the box filter;
+            # other label maps are sampled on the grid below, unfiltered
+            names = []
+            for name in group_names:
+                img_batch = batch.images[name]
+                interpolation = _interpolation_for_batch(
+                    img_batch,
+                    image_interpolation=image_interpolation,
+                    label_interpolation=label_interpolation,
+                )
+                if img_batch.is_label and interpolation != LABEL_INTERPOLATION:
+                    names.append(name)
+                    continue
+                _resample_image_batch_box(
+                    img_batch,
+                    weights=weights,
+                    output_affine=output_affine,
+                    default_pad_value=default_pad_value,
+                    default_pad_label=default_pad_label,
+                )
+            if not names:
+                continue
         img_batch = batch.images[names[0]]
         if per_sample is None:
             grid = _build_sampling_grid(
@@ -1196,11 +1253,243 @@ def _apply_spatial_to_batch(
                 image_interpolation=image_interpolation,
                 label_interpolation=label_interpolation,
                 one_hot_label_interpolation=one_hot_label_interpolation,
-                antialias=antialias,
+                antialias=gaussian,
                 default_pad_value=default_pad_value,
                 default_pad_label=default_pad_label,
                 passthrough=passthrough,
             )
+
+
+def _parse_antialias(antialias: TypeAntialias) -> TypeAntialias:
+    """Validate the *antialias* argument of [`Spatial`][torchio.Spatial]."""
+    if isinstance(antialias, bool) or antialias in ("gaussian", BOX_ANTIALIAS):
+        return antialias
+    msg = f'antialias must be a bool, "gaussian" or "box", got {antialias!r}'
+    raise ValueError(msg)
+
+
+def _box_weights_for_space(
+    *,
+    input_shape: TypeThreeInts,
+    input_affine: AffineMatrix,
+    output_shape: TypeThreeInts,
+    output_affine: AffineMatrix,
+    affine_matrix: np.ndarray | None,
+    control_points: Tensor | None,
+    per_sample: _PerSampleGrids | None,
+) -> list[np.ndarray]:
+    """Compute the per-axis weights of the box filter.
+
+    Returns:
+        One `(n_out, n_in)` weight matrix per axis.
+
+    Raises:
+        ValueError: If the output axes are not aligned with the input axes
+            or the transform includes a deformation.
+    """
+    msg = (
+        'antialias="box" requires the output axes to be aligned with the'
+        " input axes, without rotation, shear or elastic deformation"
+    )
+    if control_points is not None or per_sample is not None:
+        raise ValueError(msg)
+    transform_inv = (
+        np.eye(4)
+        if affine_matrix is None
+        else np.linalg.inv(np.asarray(affine_matrix, dtype=np.float64))
+    )
+    matrix = np.linalg.inv(input_affine.numpy()) @ transform_inv
+    matrix = matrix @ output_affine.numpy()
+    linear = matrix[:3, :3]
+    scales = np.diag(linear)
+    off_diagonal = linear - np.diag(scales)
+    if np.abs(off_diagonal).max() > 1e-6 * np.abs(scales).max():
+        raise ValueError(msg)
+    return [
+        _box_weights_1d(
+            scale=float(scales[axis]),
+            offset=float(matrix[axis, 3]),
+            input_size=input_shape[axis],
+            output_size=output_shape[axis],
+        )
+        for axis in range(3)
+    ]
+
+
+def _box_weights_1d(
+    *,
+    scale: float,
+    offset: float,
+    input_size: int,
+    output_size: int,
+) -> np.ndarray:
+    """Compute the weights mapping the input to the output along one axis.
+
+    The center of output voxel `o` is at input voxel coordinate
+    `scale * o + offset`. When the output voxel is larger than the input
+    voxel (`|scale| > 1`), the weight of input voxel `i` is the fraction of
+    the output voxel covered by `[i - 0.5, i + 0.5]`. Otherwise, the
+    weights are those of linear interpolation, using the edge voxel for
+    sources within half a voxel of the input. Rows of output voxels
+    partly or fully outside the input sum to less than one.
+
+    Args:
+        scale: Output voxel size in input voxels (negative if flipped).
+        offset: Input coordinate of the center of the first output voxel.
+        input_size: Number of input voxels.
+        output_size: Number of output voxels.
+
+    Returns:
+        `(output_size, input_size)` weight matrix.
+    """
+    centers = scale * np.arange(output_size) + offset
+    width = abs(scale)
+    weights = np.zeros((output_size, input_size), dtype=np.float64)
+    if width > 1:
+        low = (centers - width / 2)[:, np.newaxis]
+        high = (centers + width / 2)[:, np.newaxis]
+        edges = np.arange(input_size)[np.newaxis]
+        overlap = np.minimum(high, edges + 0.5) - np.maximum(low, edges - 0.5)
+        return np.clip(overlap, 0, None) / width
+    inside = (centers >= -0.5) & (centers < input_size - 0.5)
+    rows = np.flatnonzero(inside)
+    sources = np.clip(centers[rows], 0, input_size - 1)
+    lower = np.minimum(np.floor(sources).astype(int), max(input_size - 2, 0))
+    upper = np.minimum(lower + 1, input_size - 1)
+    fraction = sources - lower
+    np.add.at(weights, (rows, lower), 1 - fraction)
+    np.add.at(weights, (rows, upper), fraction)
+    return weights
+
+
+def _apply_box_weights(
+    data: Tensor,
+    weights: list[Tensor],
+    to_float: Callable[[Tensor], Tensor] | None = None,
+) -> Tensor:
+    """Apply per-axis weight matrices to a `(B, C, I, J, K)` tensor.
+
+    The first two axes are reduced on slabs along the last axis, so only
+    one slab at a time is converted to floating point.
+
+    Args:
+        data: `(B, C, I, J, K)` tensor.
+        weights: One `(n_out, n_in)` matrix per axis.
+        to_float: Function converting a slab to floating point, e.g. the
+            mask of a label. Defaults to `Tensor.float`.
+
+    Returns:
+        `(B, C, I', J', K')` filtered tensor.
+    """
+    if to_float is None:
+        to_float = Tensor.float
+    weights_i, weights_j, weights_k = weights
+    batch_size, channels, size_i, size_j, size_k = data.shape
+    slab_size = max(1, _BOX_SLAB_ELEMENTS // (batch_size * channels * size_i * size_j))
+    slabs = []
+    for start in range(0, size_k, slab_size):
+        slab = to_float(data[..., start : start + slab_size])
+        slab = einsum(slab, weights_i, "b c i j k, o i -> b c o j k")
+        slab = einsum(slab, weights_j, "b c i j k, o j -> b c i o k")
+        slabs.append(slab)
+    reduced = torch.cat(slabs, dim=-1)
+    return einsum(reduced, weights_k, "b c i j k, o k -> b c i j o")
+
+
+_BOX_SLAB_ELEMENTS = 2**25
+
+
+def _resample_image_batch_box(
+    img_batch: ImagesBatch,
+    *,
+    weights: list[np.ndarray],
+    output_affine: AffineMatrix,
+    default_pad_value: TypePadValue | float,
+    default_pad_label: float,
+) -> None:
+    """Resample a scalar image or a `"label"`-mode label map with the box filter."""
+    data = img_batch.data
+    device = data.device
+    weight_tensors = [
+        torch.as_tensor(w, dtype=torch.float32, device=device) for w in weights
+    ]
+    # Fraction of each output voxel that lies inside the input
+    sum_i, sum_j, sum_k = (w.sum(dim=1) for w in weight_tensors)
+    coverage = einsum(sum_i, sum_j, sum_k, "i, j, k -> i j k")
+    missing = rearrange(1 - coverage, "i j k -> 1 1 i j k")
+    if img_batch.is_label:
+        if data.shape[1] > 1:
+            resampled = _apply_box_weights(data, weight_tensors)
+            channel = int(default_pad_label)
+            if channel == default_pad_label and 0 <= channel < data.shape[1]:
+                resampled[:, channel : channel + 1] += missing
+            if data.dtype.is_floating_point:
+                resampled = resampled.to(data.dtype)
+        else:
+            resampled = _box_label_argmax(
+                data,
+                weight_tensors,
+                missing=missing,
+                default_pad_label=default_pad_label,
+            )
+    else:
+        fill_value = _batch_fill_value(
+            img_batch,
+            default_pad_value=default_pad_value,
+            default_pad_label=default_pad_label,
+        )
+        filtered = _apply_box_weights(data, weight_tensors)
+        fill = _prepare_fill_value(fill_value, filtered)
+        resampled = filtered if fill is None else filtered + missing * fill
+    img_batch.data = resampled
+    img_batch.affines[:] = [output_affine.clone() for _ in img_batch.affines]
+
+
+def _box_label_argmax(
+    data: Tensor,
+    weights: list[Tensor],
+    *,
+    missing: Tensor,
+    default_pad_label: float,
+) -> Tensor:
+    """Assign each output voxel the label with the largest partial volume.
+
+    The labels are processed one at a time, keeping the running maximum,
+    so memory does not grow with the number of labels. The part of an
+    output voxel outside the input counts for *default_pad_label*. Ties
+    go to the smallest label.
+
+    Args:
+        data: `(B, 1, I, J, K)` label batch.
+        weights: Per-axis box weights.
+        missing: `(1, 1, I', J', K')` fraction of each output voxel outside
+            the input.
+        default_pad_label: Label of the outside of the input.
+
+    Returns:
+        `(B, 1, I', J', K')` label batch with the input dtype.
+    """
+    pad = torch.tensor(default_pad_label, dtype=data.dtype, device=data.device)
+    labels = torch.unique(torch.cat([torch.unique(data), pad.reshape(1)]))
+    best_volume = None
+    best_label = None
+    for label in labels:
+        volume = _apply_box_weights(
+            data,
+            weights,
+            to_float=lambda slab, label=label: (slab == label).float(),
+        )
+        if label == pad:
+            volume = volume + missing
+        if best_volume is None or best_label is None:
+            best_volume = volume
+            best_label = torch.full_like(volume, float(label), dtype=data.dtype)
+            continue
+        better = volume > best_volume
+        best_volume = torch.where(better, volume, best_volume)
+        best_label = torch.where(better, label, best_label)
+    assert best_label is not None
+    return best_label
 
 
 def _group_by_input_space(
@@ -1330,7 +1619,7 @@ def _resample_label_partial_volume(
     input_shape: TypeThreeInts,
     input_affine: AffineMatrix,
     output_affine: AffineMatrix,
-    antialias: bool,
+    antialias: TypeAntialias,
     one_hot_label_interpolation: TypeImageInterpolation = "linear",
     per_sample: bool = False,
     default_pad_label: float,

@@ -1497,3 +1497,140 @@ class TestLabelInterpolation:
         assert set(data.unique().tolist()) <= {0.0, 1.0, 2.0}
         # Per-instance sampling: elements receive different geometry.
         assert not torch.equal(data[0], data[1])
+
+
+class TestBoxAntialias:
+    """Exact partial volumes with `antialias="box"`."""
+
+    @staticmethod
+    def _planes(size: int = 36) -> torch.Tensor:
+        """Planes one voxel thick along the first axis, labels 1, 2, 3."""
+        labels = torch.zeros(size, 8, 8, dtype=torch.long)
+        for x in range(size):
+            labels[x] = 1 + x % 3
+        return labels
+
+    @staticmethod
+    def _one_hot(labels: torch.Tensor, num_labels: int = 4) -> torch.Tensor:
+        return torch.stack([labels == k for k in range(num_labels)]).float()
+
+    @pytest.mark.parametrize("spacing", [0.5, 0.75, 0.9, 1.0])
+    def test_partial_volumes_match_supersampled_mean(self, spacing: float) -> None:
+        one_hot = self._one_hot(self._planes())
+        affine = np.diag([0.25, 0.25, 0.25, 1])
+        transform = tio.Resample(
+            (spacing, 0.25, 0.25),
+            label_interpolation="label",
+            antialias="box",
+        )
+        result = transform(tio.LabelMap(one_hot, affine=affine))
+        # Reference: repeat each voxel on a 0.05 mm grid, then average the
+        # sub-voxels of each output voxel
+        fine = one_hot.repeat_interleave(5, dim=1)
+        step = round(spacing / 0.05)
+        size = result.spatial_shape[0]
+        start = round(
+            (float(result.affine.origin[0]) - spacing / 2 + 0.125) / 0.05,
+        )
+        expected = fine[:, start : start + size * step]
+        expected = expected.reshape(4, size, step, 8, 8).mean(2)
+        torch.testing.assert_close(result.data, expected)
+
+    def test_factor_four_keeps_volumes(self) -> None:
+        labels = torch.zeros(16, 16, 16, dtype=torch.long)
+        for value, x in enumerate([0, 4, 5, 6], start=1):
+            labels[x] = value
+        one_hot = self._one_hot(labels, 5)
+        image = tio.LabelMap(one_hot, affine=np.diag([0.25, 0.25, 0.25, 1]))
+        transform = tio.Resample(1, label_interpolation="label", antialias="box")
+        result = transform(image).data
+        expected = torch.nn.functional.avg_pool3d(one_hot[None], 4)[0]
+        torch.testing.assert_close(result, expected)
+
+    def test_single_channel_is_argmax_of_partial_volumes(self) -> None:
+        labels = torch.randint(0, 4, (12, 12, 12))
+        affine = np.diag([0.25, 0.25, 0.25, 1])
+        transform = tio.Resample(0.9, label_interpolation="label", antialias="box")
+        single = transform(tio.LabelMap(labels[None], affine=affine)).data
+        partial = transform(tio.LabelMap(self._one_hot(labels), affine=affine)).data
+        assert single.dtype == labels.dtype
+        torch.testing.assert_close(single[0], partial.argmax(0))
+
+    def test_outside_is_background(self) -> None:
+        one_hot = self._one_hot(torch.ones(16, 16, 16, dtype=torch.long), 2)
+        image = tio.LabelMap(one_hot, affine=np.diag([0.25, 0.25, 0.25, 1]))
+        # 1 mm grid shifted by half a voxel and one voxel larger
+        target_affine = np.eye(4)
+        target_affine[:3, 3] = 0.375 - 0.5
+        transform = tio.Resample(
+            ((5, 5, 5), target_affine),
+            label_interpolation="label",
+            antialias="box",
+        )
+        result = transform(image).data
+        torch.testing.assert_close(result.sum(0), torch.ones(5, 5, 5))
+        assert result[1, 0, 2, 2] == pytest.approx(0.5)
+        assert result[1, 0, 0, 0] == pytest.approx(0.125)
+        torch.testing.assert_close(result[1, 1:4, 1:4, 1:4], torch.ones(3, 3, 3))
+
+    def test_single_channel_outside_is_pad_label(self) -> None:
+        labels = torch.full((1, 16, 16, 16), 2, dtype=torch.long)
+        image = tio.LabelMap(labels, affine=np.diag([0.25, 0.25, 0.25, 1]))
+        target_affine = np.eye(4)
+        target_affine[:3, 3] = 0.375 - 1
+        transform = tio.Resample(
+            ((6, 6, 6), target_affine),
+            label_interpolation="label",
+            antialias="box",
+            default_pad_label=7,
+        )
+        result = transform(image).data[0]
+        assert (result[0] == 7).all()
+        assert (result[1:5, 1:5, 1:5] == 2).all()
+
+    def test_scalar_image_is_mean_with_fill(self) -> None:
+        data = torch.arange(8.0).reshape(1, 8, 1, 1).expand(1, 8, 2, 2)
+        image = tio.ScalarImage(data.clone(), affine=np.eye(4))
+        transform = tio.Resample(
+            ((3, 2, 2), np.diag([4.0, 1, 1, 1])),
+            antialias="box",
+            default_pad_value=100,
+        )
+        result = transform(image).data[0, :, 0, 0]
+        # Output voxels cover [-2, 2), [2, 6) and [6, 10) in input voxel
+        # units; the input covers [-0.5, 7.5). Weights of the input voxels:
+        # (1, 1, 0.5), (0.5, 1, 1, 1, 0.5) and (0.5, 1); the rest is fill
+        expected = torch.tensor(
+            [
+                (0 + 1 + 0.5 * 2 + 1.5 * 100) / 4,
+                (0.5 * 2 + 3 + 4 + 5 + 0.5 * 6) / 4,
+                (0.5 * 6 + 7 + 2.5 * 100) / 4,
+            ],
+        )
+        torch.testing.assert_close(result, expected)
+
+    def test_rotation_raises(self) -> None:
+        image = tio.ScalarImage(torch.rand(1, 8, 8, 8))
+        transform = tio.Spatial(target=2, degrees=(0, 0, 30), antialias="box")
+        with pytest.raises(ValueError, match="aligned"):
+            transform(image)
+
+    def test_invalid_value_raises(self) -> None:
+        with pytest.raises(ValueError, match="antialias"):
+            tio.Resample(2, antialias="boxcar")  # type: ignore[arg-type]
+
+    def test_label_map_without_label_mode_is_not_filtered(self) -> None:
+        labels = torch.randint(0, 4, (1, 12, 12, 12))
+        image = tio.LabelMap(labels, affine=np.diag([0.25, 0.25, 0.25, 1]))
+        box = tio.Resample(0.9, antialias="box")(image).data
+        plain = tio.Resample(0.9)(image).data
+        torch.testing.assert_close(box, plain)
+
+    def test_replay(self) -> None:
+        image = tio.LabelMap(torch.randint(0, 4, (1, 12, 12, 12)))
+        transform = tio.Resample(2.5, label_interpolation="label", antialias="box")
+        result = transform(image)
+        params = result.applied_transforms[-1].params
+        assert params["antialias"] == "box"
+        replayed = transform.apply_with_params(image, params)
+        torch.testing.assert_close(replayed.data, result.data)

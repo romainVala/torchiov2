@@ -83,6 +83,15 @@ CASES: dict[str, Case] = {
         lambda **kw: tio.Resample(1.5, label_interpolation="label", **kw),
         spatial=True,
     ),
+    "resample-box": Case(
+        lambda **kw: tio.Resample(
+            2.3,
+            label_interpolation="label",
+            antialias="box",
+            **kw,
+        ),
+        spatial=True,
+    ),
     "crop": Case(lambda **kw: tio.Crop(cropping=(1, 2, 0, 1, 2, 0), **kw)),
     "pad": Case(lambda **kw: tio.Pad(padding=(1, 2, 0, 1, 2, 0), **kw)),
     "crop-or-pad": Case(lambda **kw: tio.CropOrPad((10, 16, 10), **kw)),
