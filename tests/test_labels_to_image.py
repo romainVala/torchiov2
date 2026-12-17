@@ -272,3 +272,42 @@ class TestLabelsToImagePartialVolumes:
         transform = tio.LabelsToImage(ignore_background=True)
         image = self._run(transform, fractions).image_from_labels.data
         assert torch.count_nonzero(image) == 0
+
+    def test_subvoxels_match_averaged_fine_image(self) -> None:
+        # Fine labels: 2 x 2 x 2 blocks with 4 voxels of each label, plus
+        # pure blocks of label 1 in the second half
+        fine = torch.zeros(1, 64, 32, 32, dtype=torch.long)
+        fine[0, :32, :, 1::2] = 1
+        fine[0, 32:] = 1
+        means, stds = [0.2, 0.6], [1.0, 2.0]
+        fine_image = self._run(
+            tio.LabelsToImage(mean=means, std=stds),
+            fine,
+        ).image_from_labels.data[0]
+        averaged = fine_image.reshape(32, 2, 16, 2, 16, 2).mean(dim=(1, 3, 5))
+        counts = torch.stack(
+            [
+                (fine[0] == k).reshape(32, 2, 16, 2, 16, 2).sum(dim=(1, 3, 5))
+                for k in range(2)
+            ],
+        ).to(torch.uint8)
+        transform = tio.LabelsToImage(mean=means, std=stds, subvoxels=8)
+        coarse = self._run(transform, counts).image_from_labels.data[0]
+        for region in (slice(0, 16), slice(16, 32)):
+            torch.testing.assert_close(
+                coarse[region].mean(),
+                averaged[region].mean(),
+                atol=0.02,
+                rtol=0,
+            )
+            assert coarse[region].std().item() == pytest.approx(
+                averaged[region].std().item(),
+                rel=0.05,
+            )
+        # Mixed blocks: (4 * 1 + 4 * 4) / 64; pure blocks of label 1: 4 / 8
+        assert coarse[:16].var().item() == pytest.approx(20 / 64, rel=0.05)
+        assert coarse[16:].var().item() == pytest.approx(4 / 8, rel=0.05)
+
+    def test_subvoxels_must_be_positive(self) -> None:
+        with pytest.raises(ValueError, match="subvoxels"):
+            tio.LabelsToImage(subvoxels=0)

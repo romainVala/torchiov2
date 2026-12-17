@@ -42,6 +42,15 @@ class LabelsToImage(Transform):
     integer weights are voxel counts and are divided by their sum over
     the channels.
 
+    By default the standard deviation $\sigma_c$ applies at the
+    resolution of the label map. With *subvoxels* $n$, it applies to
+    each of the $n$ voxels of a finer grid that make up an output voxel,
+    as if the image had been generated on that grid and averaged: the
+    noise of label $c$ becomes $\sigma_c \sqrt{w_c / n}\,\epsilon_c$,
+    the distribution of the mean of the $w_c n$ fine voxels of that
+    label. For partial volumes pooled from a grid $p$ times finer along
+    each axis, $n = p^3$.
+
     Args:
         label_key: Name of the label map to use.  If `None`, the
             first `LabelMap` selected with `include` and `exclude` is
@@ -54,6 +63,9 @@ class LabelsToImage(Transform):
         default_mean: Fallback range for label means.
         default_std: Fallback range for label stds.
         ignore_background: If `True`, label 0 is left as zero.
+        subvoxels: Number of fine voxels per voxel at which the standard
+            deviations apply. If `None`, they apply to the voxels of the
+            label map.
         **kwargs: See [`Transform`][torchio.Transform].
 
     Examples:
@@ -76,6 +88,7 @@ class LabelsToImage(Transform):
         default_mean: float | tuple[float, float] = (0.1, 0.9),
         default_std: float | tuple[float, float] = (0.01, 0.1),
         ignore_background: bool = False,
+        subvoxels: int | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -86,6 +99,10 @@ class LabelsToImage(Transform):
         self.default_mean = to_range(default_mean)
         self.default_std = to_range(default_std)
         self.ignore_background = ignore_background
+        if subvoxels is not None and subvoxels < 1:
+            msg = f"subvoxels must be a positive integer, got {subvoxels}"
+            raise ValueError(msg)
+        self.subvoxels = subvoxels
 
     def make_params(self, batch: SubjectsBatch) -> dict[str, Any]:
         """Sample per-label mean and std values (per element when batched).
@@ -179,6 +196,7 @@ class LabelsToImage(Transform):
                 element_stds,
                 seed,
                 out=generated[index, 0],
+                subvoxels=self.subvoxels,
             )
         # Create a new image batch entry.
         from ...data.batch import ImagesBatch
@@ -254,6 +272,7 @@ def _generate_element(
     stds: dict[int, float],
     seed: int | None,
     out: Tensor | None = None,
+    subvoxels: int | None = None,
 ) -> Tensor:
     """Generate Gaussian tissue for each label of one element.
 
@@ -273,6 +292,8 @@ def _generate_element(
         stds: Per-label std values.
         seed: Seed of the Gaussian noise.
         out: Zero-filled `(I, J, K)` tensor to write the image into.
+        subvoxels: Number of fine voxels per voxel at which the standard
+            deviations apply, or `None`.
 
     Returns:
         `(1, I, J, K)` synthetic image tensor.
@@ -313,12 +334,16 @@ def _generate_element(
             if count == 0:
                 continue
             noise = torch.randn(count, generator=generator).to(result.device)
-            values = noise * std + mean
             if weights is None:
-                output[mask] = values
+                scale = 1.0 if subvoxels is None else subvoxels**-0.5
+                output[mask] = noise * (std * scale) + mean
                 continue
             selected = weights[mask].to(result.dtype)
             if total is not None:
                 selected = selected / total[mask]
-            output[mask] += values * selected
+            if subvoxels is None:
+                noise_scale = selected
+            else:
+                noise_scale = (selected / subvoxels).sqrt()
+            output[mask] += mean * selected + std * noise_scale * noise
     return result[None]
