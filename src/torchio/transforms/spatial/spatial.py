@@ -2428,12 +2428,7 @@ class _SamplingGrid(_GridSlabs):
             # first to the image is applied last to the output coordinates:
             # displace the output coordinates, then map them with the
             # inverse affine to the input.
-            field = _displacement_slab(
-                self.field_planes,
-                self.output_shape[0],
-                start,
-                stop,
-            )
+            field = self._field_slab(start, stop)
             spacing = self.output_spacing
             x = x + field[0] / spacing[0]
             y = y + field[1] / spacing[1]
@@ -2454,6 +2449,20 @@ class _SamplingGrid(_GridSlabs):
         )
         deformed = mapped + displacement / self.output_spacing
         return _apply_voxel_mapping(deformed, self.output_to_input)
+
+    def _field_slab(self, start: int, stop: int) -> Tensor:
+        """Displacement in mm of the output planes `start` to `stop - 1`.
+
+        This is the only place where the dense elastic field is computed:
+        another field model only needs to return the same `(3, planes, J,
+        K)` values for any slab, identical to those of the whole field.
+        """
+        return _displacement_slab(
+            self.field_planes,
+            self.output_shape[0],
+            start,
+            stop,
+        )
 
 
 class _PerSampleSamplingGrid(_GridSlabs):
