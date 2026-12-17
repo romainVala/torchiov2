@@ -155,6 +155,15 @@ _TORCH_INTERPOLATION_MODE = {
     "linear": "bilinear",
 }
 _SUPPORTED_PAD_VALUES = ("minimum", "mean", "otsu")
+#: Number of values (output voxels times batch size and channels) resampled
+#: at once. The output is computed in slabs of planes along its first axis,
+#: so the sampling grid and the temporaries of the interpolation never cover
+#: the whole volume. Each output voxel only depends on its own coordinates,
+#: so the result does not depend on this value.
+_SLAB_ELEMENTS = 2**22
+#: Number of elements of the one-hot volume encoded at once by the `"label"`
+#: interpolation (a map with many labels is encoded a group at a time).
+_ONE_HOT_ELEMENTS = 2**27
 
 
 class Spatial(SpatialTransform):
@@ -1059,7 +1068,7 @@ def _build_grid_per_sample_checked(
     output_shape: TypeThreeInts,
     output_affine: AffineMatrix,
     affine_first: bool,
-) -> Tensor:
+) -> _PerSampleSamplingGrid:
     """Build per-element sampling grids after validating the batch size.
 
     Args:
@@ -1074,7 +1083,7 @@ def _build_grid_per_sample_checked(
             displacement.
 
     Returns:
-        The stacked per-element sampling grid.
+        The per-element sampling grids, computed slab by slab.
 
     Raises:
         RuntimeError: If the number of recorded elements does not match
@@ -1087,17 +1096,25 @@ def _build_grid_per_sample_checked(
             f" has {first_img_batch.batch_size}"
         )
         raise RuntimeError(msg)
-    return _build_per_sample_grids(
-        input_shape=input_shape,
-        input_affine=input_affine,
-        output_shape=output_shape,
-        output_affine=output_affine,
-        affine_matrices=per_sample.affine_matrices,
-        control_points_list=per_sample.control_points,
-        max_displacements=per_sample.max_displacements,
-        affine_first=affine_first,
-        device=first_img_batch.data.device,
-    )
+    # Each element uses the shared single-grid builder with its own affine
+    # matrix and elastic field, so the per-instance path inherits the exact
+    # geometry of the batch-shared path. A `None` affine and `None` field
+    # yield an identity grid (used for gated-out elements).
+    grids = [
+        _SamplingGrid(
+            input_shape=input_shape,
+            input_affine=input_affine,
+            output_shape=output_shape,
+            output_affine=output_affine,
+            affine_matrix=per_sample.affine_matrices[index],
+            control_points=per_sample.control_points[index],
+            max_displacement=per_sample.max_displacements[index],
+            affine_first=affine_first,
+            device=first_img_batch.data.device,
+        )
+        for index in range(len(per_sample.affine_matrices))
+    ]
+    return _PerSampleSamplingGrid(grids)
 
 
 def _passthrough_indices(per_sample: _PerSampleGrids) -> list[int]:
@@ -1236,8 +1253,9 @@ def _apply_spatial_to_batch(
             if not names:
                 continue
         img_batch = batch.images[names[0]]
+        grid: _GridSlabs
         if per_sample is None:
-            grid = _build_sampling_grid(
+            grid = _SamplingGrid(
                 input_shape=input_shape,
                 input_affine=input_affine,
                 output_shape=output_shape,
@@ -1262,8 +1280,6 @@ def _apply_spatial_to_batch(
             _resample_image_batch(
                 batch.images[name],
                 grid=grid,
-                per_sample=per_sample,
-                input_shape=input_shape,
                 input_affine=input_affine,
                 output_affine=output_affine,
                 image_interpolation=image_interpolation,
@@ -1840,9 +1856,7 @@ def _group_by_input_space(
 def _resample_image_batch(
     img_batch: ImagesBatch,
     *,
-    grid: Tensor,
-    per_sample: _PerSampleGrids | None,
-    input_shape: TypeThreeInts,
+    grid: _GridSlabs,
     input_affine: AffineMatrix,
     output_affine: AffineMatrix,
     image_interpolation: TypeImageInterpolation,
@@ -1858,8 +1872,6 @@ def _resample_image_batch(
     Args:
         img_batch: The image batch to resample in place.
         grid: The shared or per-sample sampling grid.
-        per_sample: Per-element geometry, or ``None`` for the shared grid.
-        input_shape: Spatial shape of the input volume.
         input_affine: Affine of the input volume.
         output_affine: Affine shared by every resampled element.
         image_interpolation: Interpolation mode for scalar images.
@@ -1883,12 +1895,10 @@ def _resample_image_batch(
         img_batch.data = _resample_label_partial_volume(
             img_batch.data,
             grid,
-            input_shape=input_shape,
             input_affine=input_affine,
             output_affine=output_affine,
             antialias=antialias,
             one_hot_label_interpolation=one_hot_label_interpolation,
-            per_sample=per_sample is not None,
             default_pad_label=float(default_pad_label),
         )
     else:
@@ -1901,11 +1911,9 @@ def _resample_image_batch(
         # Antialias: blur ScalarImages before downsampling.
         if antialias and not is_label:
             data = _antialias_batch(data, input_affine, output_affine)
-        sampler = _sample_batch if per_sample is None else _sample_batch_per_sample
-        img_batch.data = sampler(
+        img_batch.data = _sample(
             data,
             grid,
-            input_shape=input_shape,
             interpolation=interpolation,
             fill_value=fill_value,
         )
@@ -1920,14 +1928,12 @@ def _resample_image_batch(
 
 def _resample_label_partial_volume(
     data: Tensor,
-    grid: Tensor,
+    grid: _GridSlabs,
     *,
-    input_shape: TypeThreeInts,
     input_affine: AffineMatrix,
     output_affine: AffineMatrix,
     antialias: TypeAntialias,
     one_hot_label_interpolation: TypeImageInterpolation = "linear",
-    per_sample: bool = False,
     default_pad_label: float,
 ) -> Tensor:
     r"""Resample a discrete label map in a partial-volume-aware way.
@@ -1947,7 +1953,10 @@ def _resample_label_partial_volume(
     4. takes the per-voxel argmax to recover the discrete labels.
 
     This single-channel pipeline (`C == 1`) fills out-of-bounds voxels with
-    *default_pad_label*.
+    *default_pad_label*. Without antialiasing, a map with many labels is
+    one-hot encoded a group of labels at a time (see `_ONE_HOT_ELEMENTS`),
+    keeping the running maximum, so the one-hot volume of all the labels
+    is never stored; the result is the same.
 
     Multi-channel inputs (`C > 1`, an already one-hot or probabilistic map)
     take a different path: their channels are resampled with
@@ -1961,9 +1970,8 @@ def _resample_label_partial_volume(
         data: `(B, C, I, J, K)` label batch. When `C == 1` the full one-hot
             pipeline is used. When `C > 1` the channels are resampled
             without re-encoding (see above).
-        grid: `(I_out, J_out, K_out, 3)` sampling grid in input voxel
+        grid: Shared or per-sample sampling grid, in input voxel
             coordinates.
-        input_shape: Spatial shape of the input volume `(I, J, K)`.
         input_affine: Affine of the input grid.
         output_affine: Affine of the output grid.
         antialias: Whether to Gaussian-smooth the one-hot channels before
@@ -1971,10 +1979,6 @@ def _resample_label_partial_volume(
         one_hot_label_interpolation: Interpolation used to resample the
             one-hot channels (`"nearest"`, `"linear"`, or a higher-order
             B-spline mode). Defaults to `"linear"`.
-        per_sample: If `True`, *grid* carries a batch dimension
-            `(B, I_out, J_out, K_out, 3)` and each element is resampled with
-            its own coordinates (per-instance augmentation); otherwise a
-            single shared grid is used.
         default_pad_label: Value assigned to out-of-bounds voxels for
             single-channel (`C == 1`) inputs. For multi-channel inputs, the
             index of the channel set to `1` out of bounds; if it is not a
@@ -1987,98 +1991,201 @@ def _resample_label_partial_volume(
         inputs, otherwise the output is `float32` to avoid truncating the
         interpolated values.
     """
-    sampler = _sample_batch_per_sample if per_sample else _sample_batch
     if data.shape[1] > 1:
-        smoothed = data.float()
-        if antialias:
-            smoothed = _antialias_batch(smoothed, input_affine, output_affine)
-        sampled = sampler(
-            smoothed,
+        return _resample_multichannel_label(
+            data,
             grid,
-            input_shape=input_shape,
-            interpolation=one_hot_label_interpolation,
-            fill_value=0.0,
-        )
-        sampled = _fill_background_channel(
-            sampled,
-            grid,
-            input_shape=input_shape,
-            sampler=sampler,
+            input_affine=input_affine,
+            output_affine=output_affine,
+            antialias=antialias,
+            one_hot_label_interpolation=one_hot_label_interpolation,
             default_pad_label=default_pad_label,
         )
-        if data.dtype.is_floating_point:
-            return sampled.to(data.dtype)
-        return sampled
 
-    labels = torch.unique(data)
+    labels = _unique_by_slabs(data, data.new_empty(0))
     values = rearrange(data[:, 0], "b i j k -> b 1 i j k")
-    targets = rearrange(labels, "n -> 1 n 1 1 1")
-    one_hot = (values == targets).float()
+    group_size = len(labels)
+    if not antialias:
+        # The Gaussian filter of the antialiasing is applied to all the
+        # channels at once, as its convolution is not guaranteed to give
+        # the same values for another number of channels
+        group_size = max(1, _ONE_HOT_ELEMENTS // max(1, values.numel()))
+    if group_size >= len(labels):
+        targets = rearrange(labels, "n -> 1 n 1 1 1")
+        one_hot = (values == targets).float()
+        if antialias:
+            one_hot = _antialias_batch(one_hot, input_affine, output_affine)
 
-    if antialias:
-        one_hot = _antialias_batch(one_hot, input_affine, output_affine)
+        def to_labels(sampled: Tensor, voxel_grid: Tensor) -> Tensor:
+            del voxel_grid
+            winners = sampled.argmax(dim=1)
+            resampled = labels[winners]
+            # In-bounds voxels keep partition of unity (channels sum to ~1).
+            # The sampler fills voxels whose source is more than half a
+            # voxel outside the input with 0, so their channels sum to 0 and
+            # they are set to default_pad_label, as for intensity images.
+            in_bounds = sampled.sum(dim=1) > 0.5
+            resampled = torch.where(
+                in_bounds,
+                resampled,
+                torch.full_like(resampled, default_pad_label),
+            )
+            return rearrange(resampled, "b i j k -> b 1 i j k")
 
-    sampled = sampler(
-        one_hot,
+        return _sample(
+            one_hot,
+            grid,
+            interpolation=one_hot_label_interpolation,
+            fill_value=0.0,
+            channels=1,
+            dtype=data.dtype,
+            finish_slab=to_labels,
+        )
+    return _resample_label_by_groups(
+        values,
+        labels,
         grid,
-        input_shape=input_shape,
-        interpolation=one_hot_label_interpolation,
-        fill_value=0.0,
+        group_size=group_size,
+        one_hot_label_interpolation=one_hot_label_interpolation,
+        default_pad_label=default_pad_label,
     )
 
-    winners = sampled.argmax(dim=1)
-    resampled = labels[winners]
-    # In-bounds voxels keep partition of unity (channels sum to ~1). The
-    # sampler fills voxels whose source is more than half a voxel outside
-    # the input with 0, so their channels sum to 0 and they are set to
-    # default_pad_label, as for intensity images.
-    in_bounds = sampled.sum(dim=1) > 0.5
-    resampled = torch.where(
-        in_bounds,
-        resampled,
-        torch.full_like(resampled, default_pad_label),
-    )
-    out = rearrange(resampled, "b i j k -> b 1 i j k")
-    return out.to(data.dtype)
 
-
-def _fill_background_channel(
-    sampled: Tensor,
-    grid: Tensor,
+def _resample_label_by_groups(
+    values: Tensor,
+    labels: Tensor,
+    grid: _GridSlabs,
     *,
-    input_shape: TypeThreeInts,
-    sampler: Callable[..., Tensor],
+    group_size: int,
+    one_hot_label_interpolation: TypeImageInterpolation,
     default_pad_label: float,
 ) -> Tensor:
-    """Set the background channel to one in out-of-bounds voxels.
+    """Partial-volume label resampling, one group of labels at a time.
+
+    Gives the result of `_resample_label_partial_volume` on a single
+    one-hot volume: the winner of each voxel is the first label with the
+    largest resampled fraction (the argmax of all the channels, since a
+    later group must be strictly larger to win), and a voxel is inside the
+    input if its fractions sum to more than 0.5. The sums are accumulated
+    over the groups, but they are either 0 (outside, every channel is
+    filled with 0) or close to 1 (inside), so the test is unchanged.
 
     Args:
-        sampled: `(B, C, I, J, K)` resampled multi-channel label batch, whose
-            out-of-bounds voxels are zero in every channel.
-        grid: The sampling grid used for *sampled*.
-        input_shape: Spatial shape of the input volume.
-        sampler: The sampling function used for *sampled*.
-        default_pad_label: Index of the background channel.
+        values: `(B, 1, I, J, K)` label batch.
+        labels: Sorted unique labels of *values*.
+        grid: Shared or per-sample sampling grid.
+        group_size: Number of labels encoded at once.
+        one_hot_label_interpolation: Interpolation of the one-hot channels.
+        default_pad_label: Value of the out-of-bounds voxels.
 
     Returns:
-        The batch with the background channel set to one out of bounds, or
-        *sampled* unchanged if *default_pad_label* is not a channel index.
+        Resampled `(B, 1, I_out, J_out, K_out)` label batch.
     """
-    channel = int(default_pad_label)
-    if channel != default_pad_label or not 0 <= channel < sampled.shape[1]:
-        return sampled
-    # Resampling a constant volume gives 1 inside and 0 out of bounds
-    ones = sampled.new_ones(sampled.shape[0], 1, *input_shape)
-    inside = sampler(
-        ones,
-        grid,
-        input_shape=input_shape,
-        interpolation="nearest",
-        fill_value=0.0,
+    batch_size = values.shape[0]
+    output_shape = grid.output_shape
+    device = values.device
+    best = torch.empty((batch_size, *output_shape), device=device)
+    winner = torch.empty(
+        (batch_size, *output_shape),
+        dtype=torch.int32,
+        device=device,
     )
-    sampled = sampled.clone()
-    sampled[:, channel : channel + 1] += 1 - inside
-    return sampled
+    total = torch.empty((batch_size, *output_shape), device=device)
+    for first in range(0, len(labels), group_size):
+        group = labels[first : first + group_size]
+        one_hot = (values == rearrange(group, "n -> 1 n 1 1 1")).float()
+
+        def update(
+            sampled: Tensor,
+            voxel_grid: Tensor,
+            start: int,
+            stop: int,
+            first: int = first,
+        ) -> None:
+            del voxel_grid
+            index = sampled.argmax(dim=1, keepdim=True)
+            value = sampled.gather(1, index)[:, 0]
+            index = index[:, 0].to(torch.int32) + first
+            sums = sampled.sum(dim=1)
+            if first == 0:
+                best[:, start:stop] = value
+                winner[:, start:stop] = index
+                total[:, start:stop] = sums
+                return
+            better = value > best[:, start:stop]
+            best[:, start:stop] = torch.where(better, value, best[:, start:stop])
+            winner[:, start:stop] = torch.where(
+                better,
+                index,
+                winner[:, start:stop],
+            )
+            total[:, start:stop] += sums
+
+        _for_each_slab(
+            one_hot,
+            grid,
+            interpolation=one_hot_label_interpolation,
+            fill_value=0.0,
+            callback=update,
+        )
+        del one_hot
+    out = torch.empty(
+        (batch_size, 1, *output_shape),
+        dtype=values.dtype,
+        device=device,
+    )
+    for start, stop in _slab_bounds(output_shape, batch_size):
+        resampled = labels[winner[:, start:stop].long()]
+        in_bounds = total[:, start:stop] > 0.5
+        resampled = torch.where(
+            in_bounds,
+            resampled,
+            torch.full_like(resampled, default_pad_label),
+        )
+        out[:, 0, start:stop] = resampled
+    return out
+
+
+def _resample_multichannel_label(
+    data: Tensor,
+    grid: _GridSlabs,
+    *,
+    input_affine: AffineMatrix,
+    output_affine: AffineMatrix,
+    antialias: TypeAntialias,
+    one_hot_label_interpolation: TypeImageInterpolation,
+    default_pad_label: float,
+) -> Tensor:
+    """Resample the channels of a one-hot or probabilistic label map.
+
+    Out-of-bounds voxels are zero in every channel except the background
+    channel *default_pad_label*, set to one (if it is a channel index).
+    See `_resample_label_partial_volume`.
+    """
+    smoothed = data.float()
+    if antialias:
+        smoothed = _antialias_batch(smoothed, input_affine, output_affine)
+    channel = int(default_pad_label)
+    has_background = channel == default_pad_label and 0 <= channel < data.shape[1]
+    input_shape = grid.input_shape
+
+    def add_background(sampled: Tensor, voxel_grid: Tensor) -> Tensor:
+        if not has_background:
+            return sampled
+        # Resampling a constant volume gives 1 inside and 0 out of bounds
+        inside = _in_bounds(voxel_grid, input_shape).float()
+        sampled[:, channel : channel + 1] += 1 - inside
+        return sampled
+
+    dtype = data.dtype if data.dtype.is_floating_point else torch.float32
+    return _sample(
+        smoothed,
+        grid,
+        interpolation=one_hot_label_interpolation,
+        fill_value=0.0,
+        dtype=dtype,
+        finish_slab=add_background,
+    )
 
 
 def _resolve_target_space(
@@ -2199,6 +2306,158 @@ def _compute_new_shape_affine(
     )
 
 
+class _GridSlabs:
+    """Sampling grid in input voxel coordinates, computed slab by slab.
+
+    The slab `[start, stop)` holds the source coordinates of the output
+    voxels whose first index is in that range. Every coordinate is computed
+    from its own output index by elementwise operations, so a slab is,
+    bit for bit, the corresponding part of the whole grid, which is never
+    stored. The last slab is cached, so a grid that fits in one slab is
+    computed once for all the images.
+
+    Attributes:
+        input_shape: Spatial shape of the input volume.
+        output_shape: Spatial shape of the output volume.
+        batched: Whether the slabs have a leading batch dimension (one grid
+            per batch element).
+    """
+
+    batched = False
+
+    def __init__(
+        self,
+        input_shape: TypeThreeInts,
+        output_shape: TypeThreeInts,
+    ) -> None:
+        self.input_shape = input_shape
+        self.output_shape = output_shape
+        self._cache: tuple[tuple[int, int], Tensor] | None = None
+
+    def slab(self, start: int, stop: int) -> Tensor:
+        """Return the grid of the output planes `start` to `stop - 1`."""
+        if self._cache is not None and self._cache[0] == (start, stop):
+            return self._cache[1]
+        grid = self._compute(start, stop)
+        self._cache = ((start, stop), grid)
+        return grid
+
+    def full(self) -> Tensor:
+        """Return the whole grid (for tests and small volumes)."""
+        return self.slab(0, self.output_shape[0])
+
+    def _compute(self, start: int, stop: int) -> Tensor:
+        raise NotImplementedError
+
+
+class _SamplingGrid(_GridSlabs):
+    """Grid shared by all the batch elements. See `_build_sampling_grid`."""
+
+    def __init__(
+        self,
+        *,
+        input_shape: TypeThreeInts,
+        input_affine: AffineMatrix,
+        output_shape: TypeThreeInts,
+        output_affine: AffineMatrix,
+        affine_matrix: np.ndarray | None,
+        control_points: Tensor | None,
+        max_displacement: tuple[float, float, float] | None,
+        affine_first: bool,
+        device: torch.device,
+    ) -> None:
+        super().__init__(input_shape, output_shape)
+        self.device = device
+        self.affine_first = affine_first
+        self.mapping = _output_to_input_voxel_matrix(
+            input_affine=input_affine,
+            output_affine=output_affine,
+            affine_matrix=affine_matrix,
+            device=device,
+        )
+        self.control_points: Tensor | None = None
+        if control_points is None:
+            return
+        output_spacing = np.asarray(output_affine.spacing, dtype=np.float64)
+        if max_displacement is None:
+            max_displacement = _max_abs_displacement(control_points)
+        _check_folding(
+            control_points.cpu().numpy(),
+            max_displacement,
+            output_shape,
+            output_spacing,
+        )
+        self.control_points = control_points.to(device=device, dtype=torch.float32)
+        # Convert mm displacements to voxel offsets using the spacing.
+        self.output_spacing = torch.as_tensor(
+            output_affine.spacing,
+            dtype=torch.float32,
+            device=device,
+        )
+        if not affine_first:
+            self.affine_in_output = _output_to_input_voxel_matrix(
+                input_affine=output_affine,
+                output_affine=output_affine,
+                affine_matrix=affine_matrix,
+                device=device,
+            )
+            self.output_to_input = _output_to_input_voxel_matrix(
+                input_affine=input_affine,
+                output_affine=output_affine,
+                affine_matrix=None,
+                device=device,
+            )
+
+    def _compute(self, start: int, stop: int) -> Tensor:
+        output_coords = _output_voxel_coordinates(
+            self.output_shape,
+            self.device,
+            start=start,
+            stop=stop,
+        )
+        if self.control_points is None:
+            return _apply_voxel_mapping(output_coords, self.mapping)
+
+        if self.affine_first:
+            # The grid pulls values from the input, so the operation applied
+            # first to the image is applied last to the output coordinates:
+            # displace the output coordinates, then map them with the
+            # inverse affine to the input.
+            displacement = _upsample_displacement_field(
+                self.control_points,
+                self.output_shape,
+                start=start,
+                stop=stop,
+            )
+            deformed_output = output_coords + displacement / self.output_spacing
+            return _apply_voxel_mapping(deformed_output, self.mapping)
+
+        # Elastic first: apply the inverse affine within the output grid,
+        # displace the result with the field read at that location, then
+        # resample to the input grid.
+        mapped = _apply_voxel_mapping(output_coords, self.affine_in_output)
+        displacement = _sample_displacement_field(
+            self.control_points,
+            mapped,
+            self.output_shape,
+        )
+        deformed = mapped + displacement / self.output_spacing
+        return _apply_voxel_mapping(deformed, self.output_to_input)
+
+
+class _PerSampleSamplingGrid(_GridSlabs):
+    """One grid per batch element; slabs are `(B, planes, J, K, 3)`."""
+
+    batched = True
+
+    def __init__(self, grids: list[_SamplingGrid]) -> None:
+        super().__init__(grids[0].input_shape, grids[0].output_shape)
+        self.grids = grids
+
+    def _compute(self, start: int, stop: int) -> Tensor:
+        return torch.stack([grid._compute(start, stop) for grid in self.grids])
+
+
 def _build_sampling_grid(
     *,
     input_shape: TypeThreeInts,
@@ -2230,72 +2489,24 @@ def _build_sampling_grid(
     sampled at $T^{-1}(x + d(x))$; with `affine_first=False`, it is
     sampled at $y + d(y)$, where $y = T^{-1}(x)$.
 
+    The transforms do not store this grid: they compute it in slabs with
+    `_SamplingGrid`, which this function calls for the whole volume.
+
     Returns:
         Grid tensor with shape `(I_out, J_out, K_out, 3)` in input
         voxel coordinates.
     """
-    mapping = _output_to_input_voxel_matrix(
+    return _SamplingGrid(
+        input_shape=input_shape,
         input_affine=input_affine,
+        output_shape=output_shape,
         output_affine=output_affine,
         affine_matrix=affine_matrix,
+        control_points=control_points,
+        max_displacement=max_displacement,
+        affine_first=affine_first,
         device=device,
-    )
-    output_coords = _output_voxel_coordinates(output_shape, device)
-
-    if control_points is None:
-        return _apply_voxel_mapping(output_coords, mapping)
-
-    output_spacing = np.asarray(output_affine.spacing, dtype=np.float64)
-    if max_displacement is None:
-        max_displacement = _max_abs_displacement(control_points)
-    _check_folding(
-        control_points.cpu().numpy(),
-        max_displacement,
-        output_shape,
-        output_spacing,
-    )
-    # Convert mm displacements to voxel offsets using the spacing.
-    output_spacing_t = torch.as_tensor(
-        output_affine.spacing,
-        dtype=torch.float32,
-        device=device,
-    )
-
-    if affine_first:
-        # The grid pulls values from the input, so the operation applied
-        # first to the image is applied last to the output coordinates:
-        # displace the output coordinates, then map them with the inverse
-        # affine to the input.
-        displacement = _upsample_displacement_field(
-            control_points.to(device=device, dtype=torch.float32),
-            output_shape,
-        )
-        deformed_output = output_coords + displacement / output_spacing_t
-        return _apply_voxel_mapping(deformed_output, mapping)
-
-    # Elastic first: apply the inverse affine within the output grid,
-    # displace the result with the field read at that location, then
-    # resample to the input grid.
-    affine_in_output = _output_to_input_voxel_matrix(
-        input_affine=output_affine,
-        output_affine=output_affine,
-        affine_matrix=affine_matrix,
-        device=device,
-    )
-    output_to_input = _output_to_input_voxel_matrix(
-        input_affine=input_affine,
-        output_affine=output_affine,
-        affine_matrix=None,
-        device=device,
-    )
-    mapped = _apply_voxel_mapping(output_coords, affine_in_output)
-    displacement = _sample_displacement_field(
-        control_points.to(device=device, dtype=torch.float32),
-        mapped,
-        output_shape,
-    )
-    deformed = mapped + displacement / output_spacing_t
-    return _apply_voxel_mapping(deformed, output_to_input)
+    ).full()
 
 
 def _sample_displacement_field(
@@ -2356,9 +2567,17 @@ def _output_to_input_voxel_matrix(
 def _output_voxel_coordinates(
     shape: TypeThreeInts,
     device: torch.device,
+    *,
+    start: int = 0,
+    stop: int | None = None,
 ) -> Tensor:
-    """Create an `(I, J, K, 3)` meshgrid of output voxel indices."""
-    i = torch.arange(shape[0], dtype=torch.float32, device=device)
+    """Create an `(I, J, K, 3)` meshgrid of output voxel indices.
+
+    With *start* and *stop*, only the planes `start` to `stop - 1` along
+    the first axis.
+    """
+    stop = shape[0] if stop is None else stop
+    i = torch.arange(start, stop, dtype=torch.float32, device=device)
     j = torch.arange(shape[1], dtype=torch.float32, device=device)
     k = torch.arange(shape[2], dtype=torch.float32, device=device)
     grid_i, grid_j, grid_k = torch.meshgrid(i, j, k, indexing="ij")
@@ -2369,11 +2588,28 @@ def _apply_voxel_mapping(
     coords: Tensor,
     matrix: Tensor,
 ) -> Tensor:
-    """Apply a 4x4 homogeneous matrix to an `(..., 3)` coordinate tensor."""
-    ones = torch.ones(*coords.shape[:-1], 1, dtype=coords.dtype, device=coords.device)
-    homogeneous = torch.cat([coords, ones], dim=-1)
-    mapped = homogeneous @ matrix.T
-    return mapped[..., :3]
+    """Apply a 4x4 homogeneous matrix to an `(..., 3)` coordinate tensor.
+
+    The products are written with fused multiply-adds (`torch.addcmul`)
+    in the order of the matrix product `[x, y, z, 1] @ matrix.T` of the
+    BLAS library of each device: one chain of fused multiply-adds for
+    cuBLAS, two partial sums for MKL on CPU. The coordinates are the
+    same as with the matrix product (on CPU, except a few voxels that MKL
+    computes in another order at the end of its blocks), but they no
+    longer depend on the number of voxels, so the grid can be computed in
+    slabs.
+    """
+    x, y, z = coords.unbind(dim=-1)
+    rows = matrix.to(coords.dtype)
+    mapped = []
+    for row in rows[:3]:
+        if coords.device.type == "cuda":
+            value = torch.addcmul(x * row[0], y, row[1])
+            value = torch.addcmul(value, z, row[2]) + row[3]
+        else:
+            value = torch.addcmul(x * row[0], z, row[2]) + (y * row[1] + row[3])
+        mapped.append(value)
+    return torch.stack(mapped, dim=-1)
 
 
 def _voxel_coordinates_to_grid(
@@ -2387,6 +2623,29 @@ def _voxel_coordinates_to_grid(
     rearranged to `(1, K, J, I, 3)` to match PyTorch's `(D, H, W)`
     convention.
     """
+    grid = _normalize_voxel_coordinates(coords, input_shape)
+    # (I, J, K, 3) -> (1, K, J, I, 3) for grid_sample
+    return rearrange(grid, "i j k d -> 1 k j i d")
+
+
+def _voxel_coordinates_to_grid_batched(
+    coords: Tensor,
+    input_shape: TypeThreeInts,
+) -> Tensor:
+    """Normalize `(B, I, J, K, 3)` voxel coords to the `[-1, 1]` grid.
+
+    Like [`_voxel_coordinates_to_grid`][] but keeps a leading batch
+    dimension, producing `(B, K, J, I, 3)` for `F.grid_sample`.
+    """
+    grid = _normalize_voxel_coordinates(coords, input_shape)
+    return rearrange(grid, "b i j k d -> b k j i d")
+
+
+def _normalize_voxel_coordinates(
+    coords: Tensor,
+    input_shape: TypeThreeInts,
+) -> Tensor:
+    """Map voxel coordinates to `[-1, 1]` (first and last voxel centers)."""
     size_i = max(input_shape[0] - 1, 1)
     size_j = max(input_shape[1] - 1, 1)
     size_k = max(input_shape[2] - 1, 1)
@@ -2395,84 +2654,325 @@ def _voxel_coordinates_to_grid(
         dtype=torch.float32,
         device=coords.device,
     )
-    grid = 2.0 * coords / sizes - 1.0
-    # (I, J, K, 3) -> (1, K, J, I, 3) for grid_sample
-    return rearrange(grid, "i j k d -> 1 k j i d")
+    return 2.0 * coords / sizes - 1.0
 
 
-def _sample_batch(
+def _slab_bounds(
+    output_shape: TypeThreeInts,
+    elements_per_voxel: int = 1,
+) -> list[tuple[int, int]]:
+    """Split the first output axis in slabs of about `_SLAB_ELEMENTS`.
+
+    Args:
+        output_shape: Spatial shape of the output.
+        elements_per_voxel: Number of values computed for each output
+            voxel (batch size times channels).
+
+    Returns:
+        The `(start, stop)` plane indices of each slab (at least one
+        plane per slab).
+    """
+    plane = output_shape[1] * output_shape[2] * max(1, elements_per_voxel)
+    step = max(1, _SLAB_ELEMENTS // max(1, plane))
+    size = output_shape[0]
+    return [(start, min(start + step, size)) for start in range(0, size, step)]
+
+
+def _sample(
     data: Tensor,
-    voxel_grid: Tensor,
+    grid: _GridSlabs,
     *,
-    input_shape: TypeThreeInts,
     interpolation: str,
     fill_value: float | Tensor,
+    channels: int | None = None,
+    dtype: torch.dtype | None = None,
+    finish_slab: Callable[[Tensor, Tensor], Tensor] | None = None,
 ) -> Tensor:
-    """Resample a 5D batch using a shared sampling grid.
+    """Resample a `(B, C, I, J, K)` batch on *grid*, one slab at a time.
 
-    For interpolation orders 0-1 (nearest, linear), the fast
-    `F.grid_sample` path is used.  For orders 2+ (quadratic,
+    For interpolation orders 0-1 (nearest, linear), `F.grid_sample` is
+    used (nearest-neighbor values are read directly when that gives the
+    same result, see `_gather_nearest`). For orders 2+ (quadratic,
     cubic, ...), `interpol.grid_pull` provides high-order B-spline
-    interpolation.
+    interpolation. Samples up to half a voxel outside the input use the
+    edge value, as in SimpleITK; farther samples get *fill_value*.
 
     Args:
         data: `(B, C, I, J, K)` image batch.
-        voxel_grid: `(I_out, J_out, K_out, 3)` sampling grid in
-            input voxel coordinates.
-        input_shape: Spatial shape of the input volume `(I, J, K)`.
+        grid: Shared or per-sample sampling grid.
         interpolation: Interpolation mode name.
-        fill_value: Scalar or per-channel fill for out-of-bounds
-            samples.
+        fill_value: Scalar or per-channel fill for out-of-bounds samples.
+        channels: Number of output channels (default: *C*), when
+            *finish_slab* changes it.
+        dtype: Output dtype (default: the dtype of *data*).
+        finish_slab: Optional function of the sampled slab and its grid,
+            returning the values to store.
 
     Returns:
         Resampled `(B, C, I_out, J_out, K_out)` tensor.
     """
-    order = _INTERPOLATION_TO_ORDER[interpolation]
-    if order <= 1:
-        return _sample_batch_grid_sample(
-            data,
-            voxel_grid,
-            input_shape=input_shape,
-            mode=_TORCH_INTERPOLATION_MODE[interpolation],
-            fill_value=fill_value,
-        )
-    return _sample_batch_interpol(
-        data,
-        voxel_grid,
-        order=order,
-        fill_value=fill_value,
+    batch_size, num_channels = data.shape[:2]
+    out = torch.empty(
+        (
+            batch_size,
+            num_channels if channels is None else channels,
+            *grid.output_shape,
+        ),
+        dtype=data.dtype if dtype is None else dtype,
+        device=data.device,
     )
 
+    def store(sampled: Tensor, voxel_grid: Tensor, start: int, stop: int) -> None:
+        if finish_slab is not None:
+            sampled = finish_slab(sampled, voxel_grid)
+        # Same conversion as `sampled.to(out.dtype)`
+        out[:, :, start:stop] = sampled
 
-def _sample_batch_grid_sample(
+    _for_each_slab(
+        data,
+        grid,
+        interpolation=interpolation,
+        fill_value=fill_value,
+        callback=store,
+    )
+    return out
+
+
+def _for_each_slab(
     data: Tensor,
-    voxel_grid: Tensor,
+    grid: _GridSlabs,
     *,
+    interpolation: str,
+    fill_value: float | Tensor,
+    callback: Callable[..., None],
+) -> None:
+    """Resample *data* slab by slab and pass each slab to *callback*.
+
+    The slabs are computed exactly as the whole volume would be: the
+    input is converted (or prefiltered, for B-splines) once, and each
+    output voxel only depends on its own grid coordinate.
+
+    Args:
+        data: `(B, C, I, J, K)` image batch.
+        grid: Shared or per-sample sampling grid.
+        interpolation: Interpolation mode name.
+        fill_value: Scalar or per-channel fill for out-of-bounds samples.
+        callback: Called with the sampled slab `(B, C, planes, J, K)`
+            (float32, or the dtype of *data* for directly read
+            nearest-neighbor values), its grid and its `start` and `stop`
+            planes.
+    """
+    batch_size, num_channels = data.shape[:2]
+    input_shape = grid.input_shape
+    order = _INTERPOLATION_TO_ORDER[interpolation]
+    sample_slab: Callable[[Tensor], Tensor]
+    if order == 0 and _float32_round_trip_is_exact(data):
+        # Read the values instead of converting the volume to float32. The
+        # fill value is converted as the float32 result would be.
+        if not isinstance(fill_value, Tensor):
+            fill_value = torch.tensor(fill_value, dtype=torch.float32)
+        values = data.reshape(batch_size, num_channels, -1)
+
+        def sample_slab(voxel_grid: Tensor) -> Tensor:
+            return _gather_nearest(values, voxel_grid, input_shape)
+
+    elif order <= 1:
+        # (B, C, I, J, K) -> (B, C, K, J, I) for grid_sample
+        source = rearrange(data, "b c i j k -> b c k j i").float()
+        mode = _TORCH_INTERPOLATION_MODE[interpolation]
+
+        def sample_slab(voxel_grid: Tensor) -> Tensor:
+            return _grid_sample_slab(source, voxel_grid, input_shape, mode)
+
+    else:
+        coefficients = _spline_coefficients(data, order)
+
+        def sample_slab(voxel_grid: Tensor) -> Tensor:
+            return _grid_pull_slab(coefficients, voxel_grid, order)
+
+    output_shape = grid.output_shape
+    for start, stop in _slab_bounds(output_shape, batch_size * num_channels):
+        voxel_grid = grid.slab(start, stop)
+        sampled = sample_slab(voxel_grid)
+        sampled = _fill_out_of_bounds(sampled, voxel_grid, input_shape, fill_value)
+        callback(sampled, voxel_grid, start, stop)
+
+
+def _grid_sample_slab(
+    source: Tensor,
+    voxel_grid: Tensor,
     input_shape: TypeThreeInts,
     mode: str,
-    fill_value: float | Tensor,
 ) -> Tensor:
-    """Fast path: resample with F.grid_sample (orders 0-1)."""
-    batch_size = data.shape[0]
-    # Normalize voxel coords to [-1, 1] for grid_sample.
-    grid = _voxel_coordinates_to_grid(voxel_grid, input_shape)
-    # (B, C, I, J, K) -> (B, C, K, J, I) for grid_sample
-    input_5d = rearrange(data, "b c i j k -> b c k j i").float()
-    # Expand grid from (1, ...) to (B, ...)
-    grid_b = grid.expand(batch_size, -1, -1, -1, -1)
+    """Resample with `F.grid_sample` (orders 0-1).
+
+    Args:
+        source: `(B, C, K, J, I)` float input.
+        voxel_grid: `(I', J, K, 3)` shared or `(B, I', J, K, 3)`
+            per-sample grid in input voxel coordinates.
+        input_shape: Spatial shape of the input volume.
+        mode: `F.grid_sample` mode.
+
+    Returns:
+        `(B, C, I', J, K)` samples.
+    """
+    if voxel_grid.ndim == 4:
+        grid = _voxel_coordinates_to_grid(voxel_grid, input_shape)
+        grid = grid.expand(source.shape[0], -1, -1, -1, -1)
+    else:
+        grid = _voxel_coordinates_to_grid_batched(voxel_grid, input_shape)
     # Samples up to half a voxel outside the input use the edge value, as
-    # in SimpleITK; farther samples are filled below.
+    # in SimpleITK; farther samples are filled by the caller.
     sampled = functional.grid_sample(
-        input_5d,
-        grid_b,
+        source,
+        grid,
         mode=mode,
         padding_mode="border",
         align_corners=True,
     )
     # (B, C, K, J, I) -> (B, C, I, J, K)
-    sampled = rearrange(sampled, "b c k j i -> b c i j k")
-    sampled = _fill_out_of_bounds(sampled, voxel_grid, input_shape, fill_value)
-    return sampled.to(data.dtype)
+    return rearrange(sampled, "b c k j i -> b c i j k")
+
+
+def _float32_round_trip_is_exact(data: Tensor) -> bool:
+    """Whether converting *data* to float32 and back is the identity."""
+    exact = (
+        torch.bool,
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    )
+    if data.dtype in exact:
+        return True
+    if data.dtype in (torch.int32, torch.int64) and data.numel() > 0:
+        low, high = data.aminmax()
+        limit = 2**24
+        return bool(low >= -limit) and bool(high <= limit)
+    return False
+
+
+def _gather_nearest(
+    values: Tensor,
+    voxel_grid: Tensor,
+    input_shape: TypeThreeInts,
+) -> Tensor:
+    """Read the nearest-neighbor values of an input on *voxel_grid*.
+
+    Gives the values of `F.grid_sample(mode="nearest",
+    padding_mode="border", align_corners=True)` on the grid normalized by
+    `_voxel_coordinates_to_grid`, without converting the input to float:
+    as in PyTorch, a normalized coordinate $g$ is mapped back to
+    $((g + 1) / 2) (n - 1)$, clamped to $[0, n - 1]$ and rounded half to
+    even.
+
+    Args:
+        values: `(B, C, I * J * K)` flattened input.
+        voxel_grid: `(I', J, K, 3)` shared or `(B, I', J, K, 3)`
+            per-sample grid in input voxel coordinates.
+        input_shape: Spatial shape of the input volume.
+
+    Returns:
+        `(B, C, I', J, K)` samples with the dtype of the input.
+    """
+    normalized = _normalize_voxel_coordinates(voxel_grid, input_shape)
+    last = torch.tensor(
+        [size - 1 for size in input_shape],
+        dtype=torch.float32,
+        device=voxel_grid.device,
+    )
+    position = ((normalized + 1) / 2) * last
+    position = torch.minimum(torch.clamp(position, min=0), last)
+    index = torch.round(position).long()
+    del normalized, position
+    size_j, size_k = input_shape[1], input_shape[2]
+    flat = (index[..., 0] * size_j + index[..., 1]) * size_k + index[..., 2]
+    batch_size, num_channels = values.shape[:2]
+    if flat.ndim == 3:
+        sampled = values.index_select(2, flat.reshape(-1))
+        return sampled.reshape(batch_size, num_channels, *flat.shape)
+    sampled = torch.stack(
+        [
+            element.index_select(1, element_flat.reshape(-1))
+            for element, element_flat in zip(values, flat, strict=True)
+        ],
+    )
+    return sampled.reshape(batch_size, num_channels, *flat.shape[1:])
+
+
+def _spline_coefficients(data: Tensor, order: int) -> Tensor:
+    """B-spline coefficients of *data*, as `interpol.grid_pull` prefilters.
+
+    The coefficients use the mirror boundary condition of ITK (`dct1`,
+    the edge voxel is not repeated), so the result matches SimpleITK and
+    TorchIO 1 up to the image borders. They are computed once for all the
+    slabs, in place when the float32 conversion made a copy.
+    """
+    import interpol
+
+    source = data.float()
+    return interpol.spline_coeff_nd(
+        source,
+        interpolation=order,
+        bound="dct1",
+        dim=3,
+        inplace=source is not data,
+    )
+
+
+def _grid_pull_slab(
+    coefficients: Tensor,
+    voxel_grid: Tensor,
+    order: int,
+) -> Tensor:
+    """Resample B-spline *coefficients* with `interpol.grid_pull` (orders 2+).
+
+    `interpol.grid_pull` works in voxel coordinates natively and
+    supports B-spline orders up to 7.
+
+    Args:
+        coefficients: `(B, C, I, J, K)` spline coefficients.
+        voxel_grid: `(I', J, K, 3)` shared or `(B, I', J, K, 3)`
+            per-sample grid in input voxel coordinates.
+        order: B-spline order.
+
+    Returns:
+        `(B, C, I', J, K)` samples.
+    """
+    import interpol
+
+    grid = voxel_grid
+    if grid.ndim == 4:
+        grid = grid.unsqueeze(0).expand(coefficients.shape[0], -1, -1, -1, -1)
+    return interpol.grid_pull(
+        coefficients,
+        grid,
+        interpolation=order,
+        bound="dct1",
+        extrapolate=True,
+        prefilter=False,
+    )
+
+
+def _in_bounds(voxel_grid: Tensor, input_shape: TypeThreeInts) -> Tensor:
+    """Mask of the samples taken inside the input, shaped `(B or 1, 1, ...)`.
+
+    A sample is outside the input if its source coordinate is outside
+    $[-0.5, n - 0.5)$ along any axis of length $n$, that is, more than
+    half a voxel beyond the first or last voxel center. This is the
+    convention of SimpleITK, used by TorchIO v1.
+    """
+    upper = torch.as_tensor(
+        input_shape,
+        dtype=voxel_grid.dtype,
+        device=voxel_grid.device,
+    )
+    in_bounds = ((voxel_grid >= -0.5) & (voxel_grid < upper - 0.5)).all(dim=-1)
+    if in_bounds.ndim == 3:
+        return rearrange(in_bounds, "i j k -> 1 1 i j k")
+    return rearrange(in_bounds, "b i j k -> b 1 i j k")
 
 
 def _fill_out_of_bounds(
@@ -2483,10 +2983,7 @@ def _fill_out_of_bounds(
 ) -> Tensor:
     """Set the samples taken outside the input to the fill value.
 
-    A sample is outside the input if its source coordinate is outside
-    $[-0.5, n - 0.5)$ along any axis of length $n$, that is, more than
-    half a voxel beyond the first or last voxel center. This is the
-    convention of SimpleITK, used by TorchIO v1.
+    See `_in_bounds` for the samples considered outside.
 
     Args:
         sampled: `(B, C, I_out, J_out, K_out)` resampled tensor.
@@ -2499,206 +2996,13 @@ def _fill_out_of_bounds(
     Returns:
         The tensor with out-of-bounds samples replaced by the fill value.
     """
-    upper = torch.as_tensor(
-        input_shape,
-        dtype=voxel_grid.dtype,
-        device=voxel_grid.device,
-    )
-    in_bounds = ((voxel_grid >= -0.5) & (voxel_grid < upper - 0.5)).all(dim=-1)
+    in_bounds = _in_bounds(voxel_grid, input_shape)
     if in_bounds.all():
         return sampled
-    if in_bounds.ndim == 3:
-        in_bounds = rearrange(in_bounds, "i j k -> 1 1 i j k")
-    else:
-        in_bounds = rearrange(in_bounds, "b i j k -> b 1 i j k")
     fill_tensor = _prepare_fill_value(fill_value, sampled)
     if fill_tensor is None:
         fill_tensor = torch.zeros((), dtype=sampled.dtype, device=sampled.device)
     return torch.where(in_bounds, sampled, fill_tensor)
-
-
-def _sample_batch_interpol(
-    data: Tensor,
-    voxel_grid: Tensor,
-    *,
-    order: int,
-    fill_value: float | Tensor,
-) -> Tensor:
-    """High-quality path: resample with interpol.grid_pull (orders 2+).
-
-    `interpol.grid_pull` works in voxel coordinates natively and
-    supports B-spline orders up to 7. The coefficients use the mirror
-    boundary condition of ITK (`dct1`, the edge voxel is not repeated),
-    so the result matches SimpleITK and TorchIO 1 up to the image
-    borders.
-    """
-    import interpol
-
-    batch_size = data.shape[0]
-    # interpol expects: input (B, C, *spatial), grid (B, *spatial, D)
-    # Our grid is (I_out, J_out, K_out, 3). Add batch dim.
-    grid_b = voxel_grid.unsqueeze(0).expand(batch_size, -1, -1, -1, -1)
-
-    sampled = interpol.grid_pull(
-        data.float(),
-        grid_b,
-        interpolation=order,
-        bound="dct1",
-        extrapolate=True,
-        prefilter=True,
-    )
-    input_shape = (data.shape[-3], data.shape[-2], data.shape[-1])
-    sampled = _fill_out_of_bounds(sampled, voxel_grid, input_shape, fill_value)
-    return sampled.to(data.dtype)
-
-
-def _sample_batch_per_sample(
-    data: Tensor,
-    voxel_grid: Tensor,
-    *,
-    input_shape: TypeThreeInts,
-    interpolation: str,
-    fill_value: float | Tensor,
-) -> Tensor:
-    """Resample a 5D batch using a per-sample sampling grid.
-
-    Unlike [`_sample_batch`][], the grid carries its own batch dimension
-    so each element of the batch is resampled with independent
-    coordinates (per-instance augmentation).
-
-    Args:
-        data: `(B, C, I, J, K)` image batch.
-        voxel_grid: `(B, I_out, J_out, K_out, 3)` per-sample sampling
-            grid in input voxel coordinates.
-        input_shape: Spatial shape of the input volume `(I, J, K)`.
-        interpolation: Interpolation mode name.
-        fill_value: Scalar or per-channel fill for out-of-bounds samples.
-
-    Returns:
-        Resampled `(B, C, I_out, J_out, K_out)` tensor.
-    """
-    order = _INTERPOLATION_TO_ORDER[interpolation]
-    if order <= 1:
-        return _sample_batch_grid_sample_per_sample(
-            data,
-            voxel_grid,
-            input_shape=input_shape,
-            mode=_TORCH_INTERPOLATION_MODE[interpolation],
-            fill_value=fill_value,
-        )
-    return _sample_batch_interpol_per_sample(
-        data,
-        voxel_grid,
-        order=order,
-        fill_value=fill_value,
-    )
-
-
-def _voxel_coordinates_to_grid_batched(
-    coords: Tensor,
-    input_shape: TypeThreeInts,
-) -> Tensor:
-    """Normalize `(B, I, J, K, 3)` voxel coords to the `[-1, 1]` grid.
-
-    Like [`_voxel_coordinates_to_grid`][] but keeps a leading batch
-    dimension, producing `(B, K, J, I, 3)` for `F.grid_sample`.
-    """
-    size_i = max(input_shape[0] - 1, 1)
-    size_j = max(input_shape[1] - 1, 1)
-    size_k = max(input_shape[2] - 1, 1)
-    sizes = torch.tensor(
-        [size_i, size_j, size_k],
-        dtype=torch.float32,
-        device=coords.device,
-    )
-    grid = 2.0 * coords / sizes - 1.0
-    return rearrange(grid, "b i j k d -> b k j i d")
-
-
-def _sample_batch_grid_sample_per_sample(
-    data: Tensor,
-    voxel_grid: Tensor,
-    *,
-    input_shape: TypeThreeInts,
-    mode: str,
-    fill_value: float | Tensor,
-) -> Tensor:
-    """Per-sample fast path: resample with F.grid_sample (orders 0-1)."""
-    grid = _voxel_coordinates_to_grid_batched(voxel_grid, input_shape)
-    input_5d = rearrange(data, "b c i j k -> b c k j i").float()
-    sampled = functional.grid_sample(
-        input_5d,
-        grid,
-        mode=mode,
-        padding_mode="border",
-        align_corners=True,
-    )
-    sampled = rearrange(sampled, "b c k j i -> b c i j k")
-    sampled = _fill_out_of_bounds(sampled, voxel_grid, input_shape, fill_value)
-    return sampled.to(data.dtype)
-
-
-def _sample_batch_interpol_per_sample(
-    data: Tensor,
-    voxel_grid: Tensor,
-    *,
-    order: int,
-    fill_value: float | Tensor,
-) -> Tensor:
-    """Per-sample high-quality path: resample with interpol.grid_pull (orders 2+)."""
-    import interpol
-
-    sampled = interpol.grid_pull(
-        data.float(),
-        voxel_grid,
-        interpolation=order,
-        bound="dct1",
-        extrapolate=True,
-        prefilter=True,
-    )
-    input_shape = (data.shape[-3], data.shape[-2], data.shape[-1])
-    sampled = _fill_out_of_bounds(sampled, voxel_grid, input_shape, fill_value)
-    return sampled.to(data.dtype)
-
-
-def _build_per_sample_grids(
-    *,
-    input_shape: TypeThreeInts,
-    input_affine: AffineMatrix,
-    output_shape: TypeThreeInts,
-    output_affine: AffineMatrix,
-    affine_matrices: list[np.ndarray | None],
-    control_points_list: list[Tensor | None],
-    max_displacements: list[tuple[float, float, float] | None],
-    affine_first: bool,
-    device: torch.device,
-) -> Tensor:
-    """Build one sampling grid per batch element and stack them.
-
-    Each element reuses the shared single-grid builder with its own
-    affine matrix and elastic field, so the per-instance path inherits
-    the exact geometry of the batch-shared path. A `None` affine and
-    `None` field yield an identity grid (used for gated-out elements).
-
-    Returns:
-        A `(B, I_out, J_out, K_out, 3)` tensor of input voxel
-        coordinates.
-    """
-    grids = [
-        _build_sampling_grid(
-            input_shape=input_shape,
-            input_affine=input_affine,
-            output_shape=output_shape,
-            output_affine=output_affine,
-            affine_matrix=affine_matrices[index],
-            control_points=control_points_list[index],
-            max_displacement=max_displacements[index],
-            affine_first=affine_first,
-            device=device,
-        )
-        for index in range(len(affine_matrices))
-    ]
-    return torch.stack(grids, dim=0)
 
 
 def _antialias_batch(
@@ -2960,22 +3264,84 @@ def _otsu_threshold(values: Tensor) -> float:
 def _upsample_displacement_field(
     control_points: Tensor,
     output_shape: TypeThreeInts,
+    *,
+    start: int = 0,
+    stop: int | None = None,
 ) -> Tensor:
     """Trilinearly upsample a coarse `(n_i, n_j, n_k, 3)` field.
 
     The result has shape `(*output_shape, 3)` and approximates
-    cubic B-spline interpolation for smooth deformations.
+    cubic B-spline interpolation for smooth deformations. With *start*
+    and *stop*, only the planes `start` to `stop - 1` along the first
+    axis are computed.
+
+    The field is `F.interpolate(mode="trilinear", align_corners=True)`
+    over the output grid, written with the indices, weights and fused
+    multiply-adds of the PyTorch kernels (CPU and CUDA), so that any
+    slab of planes has the values of the whole field.
     """
-    # (I, J, K, 3) -> (1, 3, I, J, K) for interpolate
-    field = rearrange(control_points, "i j k d -> 1 d i j k").float()
-    dense = functional.interpolate(
-        field,
-        size=list(output_shape),
-        mode="trilinear",
-        align_corners=True,
+    stop = output_shape[0] if stop is None else stop
+    # (I, J, K, 3) -> (3, I, J, K)
+    field = rearrange(control_points, "i j k d -> d i j k").float()
+    device = field.device
+    num_i, num_j, num_k = field.shape[1:]
+    i0, i1, wi0, wi1 = _linear_upsampling_weights(
+        num_i, output_shape[0], start, stop, device
     )
-    # (1, 3, I, J, K) -> (I, J, K, 3)
-    return rearrange(dense, "1 d i j k -> i j k d")
+    j0, j1, wj0, wj1 = _linear_upsampling_weights(
+        num_j, output_shape[1], 0, output_shape[1], device
+    )
+    k0, k1, wk0, wk1 = _linear_upsampling_weights(
+        num_k, output_shape[2], 0, output_shape[2], device
+    )
+
+    def lerp(a: Tensor, b: Tensor, w0: Tensor, w1: Tensor) -> Tensor:
+        # w0 * a + w1 * b, with one rounding for w0 * a + (w1 * b)
+        return torch.addcmul(w1 * b, w0, a)
+
+    def along_k(rows: Tensor) -> Tensor:
+        return lerp(rows[..., k0], rows[..., k1], wk0, wk1)
+
+    def plane(index: Tensor) -> Tensor:
+        rows = field[:, index]
+        first = along_k(rows[:, :, j0])
+        second = along_k(rows[:, :, j1])
+        return lerp(first, second, wj0[:, None], wj1[:, None])
+
+    dense = lerp(plane(i0), plane(i1), wi0[:, None, None], wi1[:, None, None])
+    # (3, I, J, K) -> (I, J, K, 3)
+    return rearrange(dense, "d i j k -> i j k d")
+
+
+def _linear_upsampling_weights(
+    size_in: int,
+    size_out: int,
+    start: int,
+    stop: int,
+    device: torch.device,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    r"""Neighbors and weights of linear upsampling with aligned corners.
+
+    As in PyTorch, output index $o$ reads the input at $r = s \, o$ with
+    the float32 scale $s = (n_{in} - 1) / (n_{out} - 1)$, between the
+    neighbors $\lfloor r \rfloor$ and the next one (if any) with weights
+    $1 - \lambda$ and $\lambda = r - \lfloor r \rfloor$.
+
+    Returns:
+        The first and second neighbors and their weights, for the output
+        indices `start` to `stop - 1`.
+    """
+    if size_out > 1:
+        scale = torch.tensor(size_in - 1, dtype=torch.float32) / (size_out - 1)
+    else:
+        scale = torch.tensor(0, dtype=torch.float32)
+    indices = torch.arange(start, stop, dtype=torch.float32, device=device)
+    real = scale.to(device) * indices
+    first = torch.clamp(real.floor().long(), max=size_in - 1)
+    second = first + (first < size_in - 1).long()
+    weight_1 = torch.clamp(real - first.float(), 0, 1)
+    weight_0 = 1 - weight_1
+    return first, second, weight_0, weight_1
 
 
 def _check_folding(
