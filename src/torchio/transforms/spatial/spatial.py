@@ -285,9 +285,13 @@ class Spatial(SpatialTransform):
             [`Resample`][torchio.Resample] to a spacing. Output voxels
             partly outside the input get the fill value (or the
             background, see *default_pad_label*) for the missing part.
-            In every mode, label maps are filtered only when
-            `label_interpolation="label"`; otherwise they are left
-            untouched.
+            When each output voxel covers a block of whole input voxels
+            (integer factors, voxel edges aligned), the blocks are
+            averaged directly and the label of a single-channel label map
+            is the most frequent one in the block, which is faster and
+            gives the same result as block pooling. In every mode, label
+            maps are filtered only when `label_interpolation="label"`;
+            otherwise they are left untouched.
         default_pad_value: Fill rule for out-of-bounds intensity
             voxels.  `"minimum"` (default), `"mean"`, `"otsu"`,
             or a numeric value. A voxel is out of bounds if its source
@@ -1440,9 +1444,14 @@ def _resample_image_batch_box(
     sum_i, sum_j, sum_k = (w.sum(dim=1) for w in weight_tensors)
     coverage = einsum(sum_i, sum_j, sum_k, "i, j, k -> i j k")
     missing = rearrange(1 - coverage, "i j k -> 1 1 i j k")
+    blocks = _box_blocks(weights)
+    output_shape = (weights[0].shape[0], weights[1].shape[0], weights[2].shape[0])
     if img_batch.is_label:
         if data.shape[1] > 1:
-            resampled = _apply_box_weights(data, weight_tensors)
+            if blocks is None:
+                resampled = _apply_box_weights(data, weight_tensors)
+            else:
+                resampled = _pool_blocks(data, blocks, output_shape)
             channel = int(default_pad_label)
             if channel == default_pad_label and 0 <= channel < data.shape[1]:
                 resampled[:, channel : channel + 1] += missing
@@ -1452,6 +1461,8 @@ def _resample_image_batch_box(
             resampled = _box_label_argmax(
                 data,
                 weight_tensors,
+                blocks=blocks,
+                output_shape=output_shape,
                 missing=missing,
                 default_pad_label=default_pad_label,
             )
@@ -1461,11 +1472,243 @@ def _resample_image_batch_box(
             default_pad_value=default_pad_value,
             default_pad_label=default_pad_label,
         )
-        filtered = _apply_box_weights(data, weight_tensors)
+        if blocks is None:
+            filtered = _apply_box_weights(data, weight_tensors)
+        else:
+            filtered = _pool_blocks(data, blocks, output_shape)
         fill = _prepare_fill_value(fill_value, filtered)
         resampled = filtered if fill is None else filtered + missing * fill
     img_batch.data = resampled
     img_batch.affines[:] = [output_affine.clone() for _ in img_batch.affines]
+
+
+def _box_blocks(weights: list[np.ndarray]) -> list[tuple[int, int]] | None:
+    """Detect box weights that average blocks of whole input voxels.
+
+    This is the case of an integer downsampling factor (or a factor of 1)
+    on a grid whose voxel edges fall on input voxel edges: output voxel
+    `o` along an axis averages input voxels `factor * o + start` to
+    `factor * o + start + factor - 1`, some of which may be outside the
+    input.
+
+    Args:
+        weights: One `(n_out, n_in)` weight matrix per axis.
+
+    Returns:
+        One `(factor, start)` pair per axis, or `None` if any axis is not
+        an exact block average.
+    """
+    blocks = []
+    for matrix in weights:
+        n_out, n_in = matrix.shape
+        peak = matrix.max()
+        if peak <= 0:
+            return None
+        factor = round(1 / peak)
+        if factor < 1 or abs(peak * factor - 1) > 1e-9:
+            return None
+        # Offset of the blocks, read on a row fully inside the input
+        full_rows = np.flatnonzero((matrix > 0).sum(axis=1) == factor)
+        if full_rows.size == 0:
+            return None
+        row = int(full_rows[0])
+        start = int(np.flatnonzero(matrix[row])[0]) - factor * row
+        expected = np.zeros_like(matrix)
+        for row in range(n_out):
+            low = max(0, factor * row + start)
+            high = min(n_in, factor * row + start + factor)
+            if low < high:
+                expected[row, low:high] = 1 / factor
+        if not np.allclose(matrix, expected, rtol=0, atol=1e-9):
+            return None
+        blocks.append((factor, start))
+    return blocks
+
+
+def _block_slab(
+    data: Tensor,
+    blocks: list[tuple[int, int]],
+    rows: tuple[int, int],
+    output_shape: TypeThreeInts,
+    *,
+    fill: float | int,
+    convert: Callable[[Tensor], Tensor],
+) -> Tensor:
+    """Gather the input blocks of a slab of output planes.
+
+    Args:
+        data: `(B, C, I, J, K)` input tensor.
+        blocks: Per-axis `(factor, start)` pairs.
+        rows: First and last (excluded) output planes along the first
+            axis.
+        output_shape: Spatial shape of the output.
+        fill: Value of the voxels of the blocks outside the input.
+        convert: Function converting the gathered input voxels.
+
+    Returns:
+        `(B, C, n, f_i, J', f_j, K', f_k)` tensor, with `n` output planes.
+    """
+    batch_size, channels = data.shape[:2]
+    sizes = [rows[1] - rows[0], output_shape[1], output_shape[2]]
+    firsts = [rows[0], 0, 0]
+    targets = []
+    sources = []
+    for axis, ((factor, start), size, first) in enumerate(
+        zip(blocks, sizes, firsts, strict=True),
+    ):
+        low = start + factor * first
+        high = low + factor * size
+        source_low = max(low, 0)
+        source_high = min(high, data.shape[2 + axis])
+        if source_low >= source_high:
+            source_low = source_high = 0
+        targets.append(slice(source_low - low, source_high - low))
+        sources.append(slice(source_low, source_high))
+    gathered = convert(data[:, :, sources[0], sources[1], sources[2]])
+    shape = [factor * size for (factor, _), size in zip(blocks, sizes, strict=True)]
+    slab = torch.full(
+        (batch_size, channels, *shape),
+        fill,
+        dtype=gathered.dtype,
+        device=data.device,
+    )
+    slab[:, :, targets[0], targets[1], targets[2]] = gathered
+    (fi, _), (fj, _), (fk, _) = blocks
+    return slab.view(
+        batch_size,
+        channels,
+        sizes[0],
+        fi,
+        sizes[1],
+        fj,
+        sizes[2],
+        fk,
+    )
+
+
+def _block_rows_step(
+    blocks: list[tuple[int, int]],
+    output_shape: TypeThreeInts,
+    elements_per_voxel: int,
+) -> int:
+    """Number of output planes per slab for the block paths."""
+    voxels = blocks[0][0] * output_shape[1] * blocks[1][0] * output_shape[2]
+    voxels *= blocks[2][0]
+    return max(1, _BOX_SLAB_ELEMENTS // max(1, voxels * elements_per_voxel))
+
+
+def _pool_blocks(
+    data: Tensor,
+    blocks: list[tuple[int, int]],
+    output_shape: TypeThreeInts,
+) -> Tensor:
+    """Average blocks of input voxels (box filter with integer factors).
+
+    Voxels of the blocks outside the input count as zero, as in
+    `_apply_box_weights`.
+
+    Args:
+        data: `(B, C, I, J, K)` tensor.
+        blocks: Per-axis `(factor, start)` pairs from `_box_blocks`.
+        output_shape: Spatial shape of the output.
+
+    Returns:
+        `(B, C, I', J', K')` float32 tensor.
+    """
+    batch_size, channels = data.shape[:2]
+    output = torch.empty(
+        batch_size,
+        channels,
+        *output_shape,
+        dtype=torch.float32,
+        device=data.device,
+    )
+    volume = blocks[0][0] * blocks[1][0] * blocks[2][0]
+    step = _block_rows_step(blocks, output_shape, batch_size * channels)
+    for start in range(0, output_shape[0], step):
+        stop = min(start + step, output_shape[0])
+        slab = _block_slab(
+            data,
+            blocks,
+            (start, stop),
+            output_shape,
+            fill=0,
+            convert=Tensor.float,
+        )
+        output[:, :, start:stop] = slab.sum(dim=(3, 5, 7)) / volume
+    return output
+
+
+def _block_label_mode(
+    data: Tensor,
+    blocks: list[tuple[int, int]],
+    *,
+    labels: Tensor,
+    pad: Tensor,
+    output_shape: TypeThreeInts,
+) -> Tensor:
+    """Most frequent label of each block of input voxels.
+
+    Voxels of the blocks outside the input count for *pad*. Ties go to
+    the smallest label.
+
+    Args:
+        data: `(B, 1, I, J, K)` label tensor.
+        blocks: Per-axis `(factor, start)` pairs from `_box_blocks`.
+        labels: Sorted labels of *data*, including *pad*.
+        pad: Label of the outside of the input.
+        output_shape: Spatial shape of the output.
+
+    Returns:
+        `(B, 1, I', J', K')` label tensor with the input dtype.
+    """
+    batch_size = data.shape[0]
+    num_labels = len(labels)
+    volume = blocks[0][0] * blocks[1][0] * blocks[2][0]
+    sorted_labels = labels.to(torch.float64)
+    pad_index = int(torch.searchsorted(sorted_labels, pad.to(torch.float64)))
+    output = torch.empty(batch_size, 1, *output_shape, dtype=data.dtype)
+    output = output.to(data.device)
+    plane = output_shape[1] * output_shape[2]
+    rows_per_slab = max(
+        1,
+        _BOX_SLAB_ELEMENTS // max(1, batch_size * plane * max(num_labels, volume)),
+    )
+
+    def to_index(values: Tensor) -> Tensor:
+        return torch.searchsorted(sorted_labels, values.to(torch.float64))
+
+    count_dtype = torch.int16 if volume < 2**15 else torch.int32
+    for start in range(0, output_shape[0], rows_per_slab):
+        stop = min(start + rows_per_slab, output_shape[0])
+        slab = _block_slab(
+            data,
+            blocks,
+            (start, stop),
+            output_shape,
+            fill=pad_index,
+            convert=to_index,
+        )
+        # (B, 1, n, fi, J', fj, K', fk) -> (voxels, block)
+        slab = rearrange(slab, "b 1 n x j y k z -> (b n j k) (x y z)")
+        counts = torch.zeros(
+            slab.shape[0],
+            num_labels,
+            dtype=count_dtype,
+            device=data.device,
+        )
+        ones = torch.ones(1, 1, dtype=count_dtype, device=data.device)
+        counts.scatter_add_(1, slab, ones.expand_as(slab))
+        # argmax returns the first maximum, i.e. the smallest label
+        best = labels[counts.argmax(dim=1)]
+        output[:, :, start:stop] = rearrange(
+            best,
+            "(b n j k) -> b 1 n j k",
+            b=batch_size,
+            n=stop - start,
+            j=output_shape[1],
+        )
+    return output
 
 
 def _unique_by_slabs(data: Tensor, extra: Tensor) -> Tensor:
@@ -1486,6 +1729,8 @@ def _box_label_argmax(
     data: Tensor,
     weights: list[Tensor],
     *,
+    blocks: list[tuple[int, int]] | None = None,
+    output_shape: TypeThreeInts | None = None,
     missing: Tensor,
     default_pad_label: float,
 ) -> Tensor:
@@ -1494,11 +1739,15 @@ def _box_label_argmax(
     The labels are processed one at a time, keeping the running maximum,
     so memory does not grow with the number of labels. The part of an
     output voxel outside the input counts for *default_pad_label*. Ties
-    go to the smallest label.
+    go to the smallest label. With *blocks* (integer factors), the labels
+    of each block are counted in one pass instead.
 
     Args:
         data: `(B, 1, I, J, K)` label batch.
         weights: Per-axis box weights.
+        blocks: Per-axis `(factor, start)` of the output blocks, from
+            `_box_blocks`, or `None`.
+        output_shape: Spatial shape of the output, needed with *blocks*.
         missing: `(1, 1, I', J', K')` fraction of each output voxel outside
             the input.
         default_pad_label: Label of the outside of the input.
@@ -1508,6 +1757,14 @@ def _box_label_argmax(
     """
     pad = torch.tensor(default_pad_label, dtype=data.dtype, device=data.device)
     labels = _unique_by_slabs(data, extra=pad.reshape(1))
+    if blocks is not None and output_shape is not None:
+        return _block_label_mode(
+            data,
+            blocks,
+            labels=labels,
+            pad=pad,
+            output_shape=output_shape,
+        )
     best_volume = None
     best_label = None
     for label in labels:

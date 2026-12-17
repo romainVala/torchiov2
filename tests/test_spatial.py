@@ -1626,6 +1626,117 @@ class TestBoxAntialias:
         plain = tio.Resample(0.9)(image).data
         torch.testing.assert_close(box, plain)
 
+    @staticmethod
+    def _fast_and_general(
+        monkeypatch: pytest.MonkeyPatch,
+        transform: tio.Transform,
+        subject: tio.Subject,
+    ) -> tuple[tio.Subject, tio.Subject]:
+        """Apply *transform* with the block path, then without it."""
+        from torchio.transforms.spatial import spatial
+
+        calls = []
+        original = spatial._box_blocks
+
+        def spy(weights):
+            blocks = original(weights)
+            calls.append(blocks)
+            return blocks
+
+        monkeypatch.setattr(spatial, "_box_blocks", spy)
+        fast = transform(subject)
+        assert calls
+        assert all(blocks is not None for blocks in calls)
+        monkeypatch.setattr(spatial, "_box_blocks", lambda weights: None)
+        general = transform(subject)
+        return fast, general
+
+    @pytest.mark.parametrize(
+        ("target", "padding"),
+        [
+            ((0.5, 0.5, 0.5), 0),
+            ((1.0, 1.0, 1.0), 0),
+            ((0.5, 0.25, 0.75), 0),
+            ((1.0, 0.5, 0.5), 3),
+        ],
+    )
+    def test_integer_factors_match_general_path(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        target: tuple[float, float, float],
+        padding: int,
+    ) -> None:
+        torch.manual_seed(0)
+        labels = torch.randint(0, 5, (1, 23, 18, 14), dtype=torch.int16)
+        one_hot = torch.cat([labels == k for k in range(5)]).to(torch.uint8)
+        intensity = torch.rand(2, 23, 18, 14)
+        affine = np.diag([0.25, 0.25, 0.25, 1])
+        # Shift the target so that blocks overlap the outside of the input
+        out_affine = np.diag([*target, 1])
+        out_affine[:3, 3] = [-padding * 0.25 + (t - 0.25) / 2 for t in target]
+        shape = [-(-(23 + 2 * padding) * 25 // round(t * 100)) for t in target]
+        shape[1] = -(-(18 + 2 * padding) * 25 // round(target[1] * 100))
+        shape[2] = -(-(14 + 2 * padding) * 25 // round(target[2] * 100))
+        reference = tio.ScalarImage(torch.zeros(1, *shape), affine=out_affine)
+        subject = tio.Subject(
+            labels=tio.LabelMap(labels, affine=affine),
+            one_hot=tio.LabelMap(one_hot, affine=affine),
+            t1=tio.ScalarImage(intensity, affine=affine),
+        )
+        transform = tio.Resample(
+            reference,
+            label_interpolation="label",
+            antialias="box",
+            default_pad_value=0.5,
+            default_pad_label=0,
+        )
+        fast, general = self._fast_and_general(monkeypatch, transform, subject)
+        # Exact reference: pad with the pad label, count the labels of each
+        # block, ties to the smallest label (the general path can break
+        # ties differently by rounding)
+        factors = [round(t / 0.25) for t in target]
+        padded = np.zeros([f * n for f, n in zip(factors, shape, strict=True)])
+        padded[
+            padding : padding + 23, padding : padding + 18, padding : padding + 14
+        ] = labels[0].numpy()
+        blocks = padded.reshape(
+            shape[0], factors[0], shape[1], factors[1], shape[2], factors[2]
+        ).transpose(0, 2, 4, 1, 3, 5)
+        blocks = blocks.reshape(*shape, -1).astype(int)
+        counts = np.stack([(blocks == k).sum(-1) for k in range(5)])
+        expected = counts.argmax(0)
+        assert np.array_equal(fast.labels.data[0].numpy(), expected)
+        assert fast.labels.data.dtype == labels.dtype
+        torch.testing.assert_close(fast.one_hot.data, general.one_hot.data)
+        torch.testing.assert_close(fast.t1.data, general.t1.data)
+
+    def test_block_mode_ties_go_to_smallest_label(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        labels = torch.zeros(1, 2, 2, 2, dtype=torch.long)
+        labels[0, 0] = 7
+        labels[0, 1] = 3
+        affine = np.diag([0.25, 0.25, 0.25, 1])
+        transform = tio.Resample(0.5, label_interpolation="label", antialias="box")
+        subject = tio.Subject(labels=tio.LabelMap(labels, affine=affine))
+        fast, general = self._fast_and_general(monkeypatch, transform, subject)
+        assert fast.labels.data.flatten().tolist() == [3]
+        assert torch.equal(fast.labels.data, general.labels.data)
+
+    def test_non_integer_factor_uses_general_path(self) -> None:
+        from torchio.transforms.spatial import spatial
+
+        weights = [
+            spatial._box_weights_1d(
+                scale=3.6,
+                offset=1.3,
+                input_size=20,
+                output_size=5,
+            ),
+        ] * 3
+        assert spatial._box_blocks(weights) is None
+
     def test_replay(self) -> None:
         image = tio.LabelMap(torch.randint(0, 4, (1, 12, 12, 12)))
         transform = tio.Resample(2.5, label_interpolation="label", antialias="box")
