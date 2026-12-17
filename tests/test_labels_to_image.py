@@ -196,3 +196,79 @@ class TestLabelsToImageBatchLabels:
                 replayed.image_from_labels.data,
                 result.image_from_labels.data,
             )
+
+
+class TestLabelsToImagePartialVolumes:
+    """Label maps with several channels hold partial volumes."""
+
+    @staticmethod
+    def _run(transform: tio.Transform, data: torch.Tensor) -> tio.Subject:
+        return transform(tio.Subject(seg=tio.LabelMap(data)))
+
+    @staticmethod
+    def _labels() -> torch.Tensor:
+        labels = torch.zeros(1, 6, 5, 4, dtype=torch.long)
+        labels[0, 2:] = 1
+        labels[0, 4:, 3:] = 2
+        return labels
+
+    def test_one_hot_matches_label_map(self) -> None:
+        labels = self._labels()
+        one_hot = torch.cat([labels == k for k in range(3)]).float()
+        transform = tio.LabelsToImage(
+            mean=[0.1, 0.5, 0.9],
+            std=[0.0, 0.0, 0.0],
+        )
+        image = self._run(transform, labels).image_from_labels.data
+        pv_image = self._run(transform, one_hot).image_from_labels.data
+        torch.testing.assert_close(pv_image, image)
+
+    def test_image_is_weighted_sum_of_means(self) -> None:
+        fractions = torch.zeros(3, 2, 2, 2)
+        fractions[0] = 0.25
+        fractions[1] = 0.75
+        fractions[2, 1] = 0.5
+        transform = tio.LabelsToImage(mean=[0.2, 0.6, 1.0], std=[0.0, 0.0, 0.0])
+        image = self._run(transform, fractions).image_from_labels.data
+        expected = 0.25 * 0.2 + 0.75 * 0.6 + fractions[2] * 1.0
+        torch.testing.assert_close(image[0], expected)
+
+    def test_integer_counts_are_normalized(self) -> None:
+        torch.manual_seed(0)
+        counts = torch.randint(0, 9, (3, 4, 4, 4), dtype=torch.uint8)
+        counts[0] += 1  # no voxel without weight
+        fractions = counts.float() / counts.sum(dim=0, keepdim=True)
+        transform = tio.LabelsToImage(std=(0.05, 0.1))
+        result = self._run(transform, counts)
+        params = result.applied_transforms[-1].params
+        replay = transform.apply_with_params(
+            tio.Subject(seg=tio.LabelMap(fractions)),
+            params,
+        )
+        torch.testing.assert_close(
+            replay.image_from_labels.data,
+            result.image_from_labels.data,
+        )
+
+    def test_noise_variance_follows_weights(self) -> None:
+        # Voxel = w (mu_0 + s eps_0) + (1 - w)(mu_1 + s eps_1)
+        fractions = torch.zeros(2, 40, 40, 40)
+        fractions[0] = 0.5
+        fractions[1] = 0.5
+        transform = tio.LabelsToImage(mean=[0.0, 0.0], std=[1.0, 1.0])
+        image = self._run(transform, fractions).image_from_labels.data
+        assert image.std().item() == pytest.approx(0.5**0.5, rel=0.05)
+
+    def test_only_labels_with_weight_get_parameters(self) -> None:
+        fractions = torch.zeros(4, 2, 2, 2)
+        fractions[1] = 1
+        result = self._run(tio.LabelsToImage(), fractions)
+        params = result.applied_transforms[-1].params
+        assert sorted(params["means"]) == [1]
+
+    def test_ignore_background_channel(self) -> None:
+        fractions = torch.zeros(2, 2, 2, 2)
+        fractions[0] = 1
+        transform = tio.LabelsToImage(ignore_background=True)
+        image = self._run(transform, fractions).image_from_labels.data
+        assert torch.count_nonzero(image) == 0

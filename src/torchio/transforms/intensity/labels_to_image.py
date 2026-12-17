@@ -32,6 +32,15 @@ class LabelsToImage(Transform):
     by *image_key*.  Existing images are **not** modified.
 
     Only [`LabelMap`][torchio.LabelMap] images are used as input.
+    A single-channel label map holds one label per voxel. A label map
+    with several channels holds partial volumes: channel $c$ is the
+    weight $w_c$ of label $c$ in each voxel, and the voxel intensity is
+    $\sum_c w_c (\mu_c + \sigma_c \epsilon_c)$, with independent
+    standard normal noise $\epsilon_c$. Floating-point weights are used
+    as they are, e.g. the fractions computed by
+    [`Resample`][torchio.Resample] with `label_interpolation="label"`;
+    integer weights are voxel counts and are divided by their sum over
+    the channels.
 
     Args:
         label_key: Name of the label map to use.  If `None`, the
@@ -89,14 +98,14 @@ class LabelsToImage(Transform):
         n = self._resolve_n(batch)
         if n is None:
             # Shared parameters: one value per label present in any element
-            unique = sorted(int(v) for v in label_batch.data.unique().tolist())
+            unique = _labels_present(label_batch.data)
             means, stds = self._sample_label_values(unique)
             return {"means": means, "stds": stds, "seed": _sample_seed()}
         means_list: list[dict[int, float]] = []
         stds_list: list[dict[int, float]] = []
         seeds: list[int] = []
         for element in label_batch.data:
-            unique = sorted(int(v) for v in element.unique().tolist())
+            unique = _labels_present(element[None])
             means, stds = self._sample_label_values(unique)
             means_list.append(means)
             stds_list.append(stds)
@@ -153,18 +162,24 @@ class LabelsToImage(Transform):
             means = [params["means"]] * batch_size
             stds = [params["stds"]] * batch_size
             seeds = [params.get("seed")] * batch_size
-        generated = torch.stack(
-            [
-                _generate_element(element, element_means, element_stds, seed)
-                for element, element_means, element_stds, seed in zip(
-                    label_batch.data,
-                    means,
-                    stds,
-                    seeds,
-                    strict=True,
-                )
-            ],
+        # Each element is written in place, without a stacked copy
+        data = label_batch.data
+        generated = torch.zeros(
+            data.shape[0],
+            1,
+            *data.shape[2:],
+            device=data.device,
         )
+        for index, (element, element_means, element_stds, seed) in enumerate(
+            zip(data, means, stds, seeds, strict=True),
+        ):
+            _generate_element(
+                element,
+                element_means,
+                element_stds,
+                seed,
+                out=generated[index, 0],
+            )
         # Create a new image batch entry.
         from ...data.batch import ImagesBatch
 
@@ -194,6 +209,40 @@ class LabelsToImage(Transform):
         raise KeyError(msg)
 
 
+_SLAB_VOXELS = 2**24
+
+
+def _slabs(size: int, plane: int) -> list[slice]:
+    """Slices of whole planes along the first spatial axis.
+
+    The number of planes depends only on the shape, so the noise drawn
+    for a given seed does not depend on the device.
+    """
+    step = max(1, _SLAB_VOXELS // max(1, plane))
+    return [slice(start, start + step) for start in range(0, size, step)]
+
+
+def _labels_present(data: Tensor) -> list[int]:
+    """Sorted labels present in a `(B, C, I, J, K)` label batch.
+
+    For a single-channel label map these are the voxel values; with
+    several channels (partial volumes), the indices of the channels
+    with a nonzero weight in some voxel. The volume is read in slabs to
+    bound the memory.
+    """
+    plane = data.shape[0] * data.shape[3] * data.shape[4]
+    slabs = _slabs(data.shape[2], plane)
+    if data.shape[1] == 1:
+        values = torch.cat([torch.unique(data[:, :, slab]) for slab in slabs])
+        return sorted(int(v) for v in torch.unique(values).tolist())
+    present = []
+    for channel in range(data.shape[1]):
+        weights = data[:, channel]
+        if any(bool(weights[:, slab].any()) for slab in slabs):
+            present.append(channel)
+    return present
+
+
 def _sample_seed() -> int:
     """Sample a seed for the Gaussian noise from the global RNG."""
     return int(torch.randint(0, 2**31, (1,)).item())
@@ -204,35 +253,72 @@ def _generate_element(
     means: dict[int, float],
     stds: dict[int, float],
     seed: int | None,
+    out: Tensor | None = None,
 ) -> Tensor:
     """Generate Gaussian tissue for each label of one element.
 
-    The noise of each label is drawn in increasing label order from a
-    generator seeded with *seed*, so the result depends only on the
-    parameters of the element. Without a seed (parameters recorded
-    before the seed was added), the global RNG is used.
+    The volume is processed in slabs of planes along the first axis. In
+    each slab, the noise of each label is drawn inside the label (the
+    voxels with a nonzero weight for partial volumes), in increasing
+    label order, from a generator seeded with *seed*, so the result
+    depends only on the parameters of the element and its shape. Without
+    a seed (parameters recorded before the seed was added), the global
+    RNG is used.
 
     Args:
-        label_data: `(C, I, J, K)` label tensor.
+        label_data: `(C, I, J, K)` label tensor: one label per voxel if
+            `C == 1`, otherwise the partial volume of label `c` in
+            channel `c`.
         means: Per-label mean values.
         stds: Per-label std values.
         seed: Seed of the Gaussian noise.
+        out: Zero-filled `(I, J, K)` tensor to write the image into.
 
     Returns:
         `(1, I, J, K)` synthetic image tensor.
     """
     spatial = label_data.shape[1:]
-    result = torch.zeros(1, *spatial, device=label_data.device)
+    if out is None:
+        out = torch.zeros(spatial, device=label_data.device)
+    result = out
     generator = None
     if seed is not None:
         generator = torch.Generator(device="cpu")
         generator.manual_seed(int(seed))
+    partial_volumes = label_data.shape[0] > 1
+    normalize = partial_volumes and not label_data.dtype.is_floating_point
+    labels = []
     for label_val in sorted(int(label) for label in means):
         mean = means[label_val]
         std = stds.get(label_val, 0.0)
         if mean == 0.0 and std == 0.0:
             continue
-        mask = (label_data[0:1] == label_val).to(dtype=result.dtype)
-        noise = torch.randn(1, *spatial, generator=generator).to(result.device)
-        result += (noise * std + mean) * mask
-    return result
+        if partial_volumes and not 0 <= label_val < label_data.shape[0]:
+            continue
+        labels.append((label_val, mean, std))
+    for slab in _slabs(spatial[0], spatial[1] * spatial[2]):
+        data = label_data[:, slab]
+        output = result[slab]
+        total = None
+        if normalize:
+            total = data.sum(dim=0, dtype=torch.float32)
+        for label_val, mean, std in labels:
+            if partial_volumes:
+                weights = data[label_val]
+                mask = weights != 0
+            else:
+                weights = None
+                mask = data[0] == label_val
+            count = int(mask.count_nonzero())
+            if count == 0:
+                continue
+            noise = torch.randn(count, generator=generator).to(result.device)
+            values = noise * std + mean
+            if weights is None:
+                output[mask] = values
+                continue
+            selected = weights[mask].to(result.dtype)
+            if total is not None:
+                selected = selected / total[mask]
+            output[mask] += values * selected
+    return result[None]
