@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -847,6 +848,21 @@ class TestElasticDeformation:
                 shape=(10, 10, 10),
                 spacing=np.array([1.0, 1.0, 1.0]),
             )
+
+    def test_folding_warning_uses_control_point_spacing(self) -> None:
+        # 7 control points over 96 voxels of 1 mm are 95 / 6 = 15.8 mm
+        # apart, so 10 mm may fold (the B-spline grid of TorchIO 1, 96 / 4
+        # = 24 mm, did not warn); 7 mm does not
+        kwargs = {
+            "control_points": np.zeros((7, 7, 7, 3)),
+            "shape": (96, 96, 96),
+            "spacing": np.array([1.0, 1.0, 1.0]),
+        }
+        with pytest.warns(RuntimeWarning, match="folding"):
+            _check_folding(max_displacement=(10.0, 10.0, 10.0), **kwargs)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            _check_folding(max_displacement=(7.0, 7.0, 7.0), **kwargs)
 
 
 class TestPadValue:

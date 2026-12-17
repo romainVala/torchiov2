@@ -155,7 +155,6 @@ _TORCH_INTERPOLATION_MODE = {
     "linear": "bilinear",
 }
 _SUPPORTED_PAD_VALUES = ("minimum", "mean", "otsu")
-_SPLINE_ORDER = 3
 
 
 class Spatial(SpatialTransform):
@@ -2978,12 +2977,16 @@ def _check_folding(
 
     Folding occurs when a control point moves past its neighbor,
     inverting the local Jacobian.  The heuristic checks whether the
-    maximum displacement exceeds half the coarse-grid spacing.
+    maximum displacement exceeds half the spacing of the control
+    points. The field is the trilinear interpolation of control points
+    placed from the first to the last voxel center, so along an axis
+    with $n$ points and $N$ voxels of size $s$ they are
+    $(N - 1) s / (n - 1)$ apart. (The B-spline grid of TorchIO 1 had
+    $n - 3$ intervals over the image instead.)
     """
     num_control_points = np.array(control_points.shape[:-1], dtype=np.float64)
-    image_bounds = np.array(shape, dtype=np.float64) * spacing
-    mesh_shape = num_control_points - _SPLINE_ORDER
-    grid_spacing = image_bounds / mesh_shape
+    extent = (np.array(shape, dtype=np.float64) - 1) * spacing
+    grid_spacing = extent / (num_control_points - 1)
     conflicts = np.array(max_displacement, dtype=np.float64) > grid_spacing / 2
     if np.any(conflicts):
         (where,) = np.where(conflicts)
