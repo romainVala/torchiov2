@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 import torchio as tio
@@ -167,6 +168,35 @@ class TestWeightedSampler:
         assert len(patches) == 10
         for p in patches:
             assert p.t1.spatial_shape == (4, 4, 4)
+
+    @pytest.mark.parametrize("patch_size", [(10, 10, 1), (4, 5, 1), (10, 1, 1)])
+    def test_every_valid_center_can_be_sampled(
+        self,
+        patch_size: tuple[int, int, int],
+    ) -> None:
+        # Even patch sizes: the last valid center was masked, so a patch as
+        # large as the image could never be sampled
+        shape = (10, 6, 3)
+        subject = tio.Subject(
+            t1=tio.ScalarImage(torch.rand(1, *shape)),
+            prob=tio.ScalarImage(torch.ones(1, *shape)),
+        )
+        patch_size = tuple(min(p, s) for p, s in zip(patch_size, shape, strict=True))
+        sampler = tio.WeightedSampler(subject, patch_size, probability_map="prob")
+        probability = sampler._build_probability_map()
+        valid = torch.zeros(shape)
+        for i in range(shape[0]):
+            for j in range(shape[1]):
+                for k in range(shape[2]):
+                    corner = [
+                        c - p // 2 for c, p in zip((i, j, k), patch_size, strict=True)
+                    ]
+                    fits = all(
+                        0 <= c <= n - p
+                        for c, n, p in zip(corner, shape, patch_size, strict=True)
+                    )
+                    valid[i, j, k] = float(fits)
+        assert torch.equal(probability > 0, valid > 0)
 
 
 # ---------------------------------------------------------------------------

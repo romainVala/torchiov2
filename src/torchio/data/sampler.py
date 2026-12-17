@@ -352,7 +352,8 @@ def _mask_borders(
             slices_lo: list[slice] = [slice(None)] * 3
             slices_lo[d] = slice(0, half)
             prob[tuple(slices_lo)] = 0
-        tail = spatial_shape[d] - half
+        # Last valid center: corner = center - half <= size - patch size
+        tail = spatial_shape[d] - patch_size[d] + half + 1
         if tail < spatial_shape[d]:
             slices_hi: list[slice] = [slice(None)] * 3
             slices_hi[d] = slice(tail, None)
