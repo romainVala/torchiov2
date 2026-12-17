@@ -2517,7 +2517,10 @@ def _sample_batch_interpol(
     """High-quality path: resample with interpol.grid_pull (orders 2+).
 
     `interpol.grid_pull` works in voxel coordinates natively and
-    supports B-spline orders up to 7.
+    supports B-spline orders up to 7. The coefficients use the mirror
+    boundary condition of ITK (`dct1`, the edge voxel is not repeated),
+    so the result matches SimpleITK and TorchIO 1 up to the image
+    borders.
     """
     import interpol
 
@@ -2530,7 +2533,7 @@ def _sample_batch_interpol(
         data.float(),
         grid_b,
         interpolation=order,
-        bound="dct2",
+        bound="dct1",
         extrapolate=True,
         prefilter=True,
     )
@@ -2639,7 +2642,7 @@ def _sample_batch_interpol_per_sample(
         data.float(),
         voxel_grid,
         interpolation=order,
-        bound="dct2",
+        bound="dct1",
         extrapolate=True,
         prefilter=True,
     )
