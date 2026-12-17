@@ -2085,9 +2085,12 @@ def _resample_label_by_groups(
     output_shape = grid.output_shape
     device = values.device
     best = torch.empty((batch_size, *output_shape), device=device)
+    index_dtype = (
+        torch.int16 if len(labels) <= torch.iinfo(torch.int16).max else torch.int32
+    )
     winner = torch.empty(
         (batch_size, *output_shape),
-        dtype=torch.int32,
+        dtype=index_dtype,
         device=device,
     )
     total = torch.empty((batch_size, *output_shape), device=device)
@@ -2105,7 +2108,7 @@ def _resample_label_by_groups(
             del voxel_grid
             index = sampled.argmax(dim=1, keepdim=True)
             value = sampled.gather(1, index)[:, 0]
-            index = index[:, 0].to(torch.int32) + first
+            index = index[:, 0].to(index_dtype) + first
             sums = sampled.sum(dim=1)
             if first == 0:
                 best[:, start:stop] = value
@@ -2394,7 +2397,12 @@ class _SamplingGrid(_GridSlabs):
             dtype=torch.float32,
             device=device,
         )
-        if not affine_first:
+        if affine_first:
+            self.field_planes = _displacement_planes(
+                self.control_points,
+                output_shape,
+            )
+        else:
             self.affine_in_output = _output_to_input_voxel_matrix(
                 input_affine=output_affine,
                 output_affine=output_affine,
@@ -2409,33 +2417,36 @@ class _SamplingGrid(_GridSlabs):
             )
 
     def _compute(self, start: int, stop: int) -> Tensor:
-        output_coords = _output_voxel_coordinates(
-            self.output_shape,
-            self.device,
-            start=start,
-            stop=stop,
-        )
+        # Coordinates are handled one axis at a time, broadcast instead of
+        # stored, and only stacked into (I, J, K, 3) at the end
+        x, y, z = _output_voxel_axes(self.output_shape, self.device, start, stop)
         if self.control_points is None:
-            return _apply_voxel_mapping(output_coords, self.mapping)
+            return torch.stack(_map_voxel_axes(x, y, z, self.mapping), dim=-1)
 
         if self.affine_first:
             # The grid pulls values from the input, so the operation applied
             # first to the image is applied last to the output coordinates:
             # displace the output coordinates, then map them with the
             # inverse affine to the input.
-            displacement = _upsample_displacement_field(
-                self.control_points,
-                self.output_shape,
-                start=start,
-                stop=stop,
+            field = _displacement_slab(
+                self.field_planes,
+                self.output_shape[0],
+                start,
+                stop,
             )
-            deformed_output = output_coords + displacement / self.output_spacing
-            return _apply_voxel_mapping(deformed_output, self.mapping)
+            spacing = self.output_spacing
+            x = x + field[0] / spacing[0]
+            y = y + field[1] / spacing[1]
+            z = z + field[2] / spacing[2]
+            return torch.stack(_map_voxel_axes(x, y, z, self.mapping), dim=-1)
 
         # Elastic first: apply the inverse affine within the output grid,
         # displace the result with the field read at that location, then
         # resample to the input grid.
-        mapped = _apply_voxel_mapping(output_coords, self.affine_in_output)
+        mapped = torch.stack(
+            _map_voxel_axes(x, y, z, self.affine_in_output),
+            dim=-1,
+        )
         displacement = _sample_displacement_field(
             self.control_points,
             mapped,
@@ -2564,24 +2575,23 @@ def _output_to_input_voxel_matrix(
     return torch.as_tensor(matrix, dtype=torch.float32, device=device)
 
 
-def _output_voxel_coordinates(
+def _output_voxel_axes(
     shape: TypeThreeInts,
     device: torch.device,
-    *,
-    start: int = 0,
-    stop: int | None = None,
-) -> Tensor:
-    """Create an `(I, J, K, 3)` meshgrid of output voxel indices.
+    start: int,
+    stop: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Output voxel indices along each axis, shaped to broadcast together.
 
-    With *start* and *stop*, only the planes `start` to `stop - 1` along
-    the first axis.
+    Returns:
+        Float32 indices `start` to `stop - 1` along the first axis, shaped
+        `(I, 1, 1)`, and all the indices along the second and third axes,
+        shaped `(1, J, 1)` and `(1, 1, K)`.
     """
-    stop = shape[0] if stop is None else stop
     i = torch.arange(start, stop, dtype=torch.float32, device=device)
     j = torch.arange(shape[1], dtype=torch.float32, device=device)
     k = torch.arange(shape[2], dtype=torch.float32, device=device)
-    grid_i, grid_j, grid_k = torch.meshgrid(i, j, k, indexing="ij")
-    return torch.stack([grid_i, grid_j, grid_k], dim=-1)
+    return i[:, None, None], j[None, :, None], k[None, None, :]
 
 
 def _apply_voxel_mapping(
@@ -2590,26 +2600,48 @@ def _apply_voxel_mapping(
 ) -> Tensor:
     """Apply a 4x4 homogeneous matrix to an `(..., 3)` coordinate tensor.
 
+    See `_map_voxel_axes`.
+    """
+    x, y, z = coords.unbind(dim=-1)
+    return torch.stack(_map_voxel_axes(x, y, z, matrix), dim=-1)
+
+
+def _map_voxel_axes(
+    x: Tensor,
+    y: Tensor,
+    z: Tensor,
+    matrix: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Apply a 4x4 homogeneous matrix to coordinates given axis by axis.
+
     The products are written with fused multiply-adds (`torch.addcmul`)
     in the order of the matrix product `[x, y, z, 1] @ matrix.T` of the
     BLAS library of each device: one chain of fused multiply-adds for
     cuBLAS, two partial sums for MKL on CPU. The coordinates are the
     same as with the matrix product (on CPU, except a few voxels that MKL
-    computes in another order at the end of its blocks), but they no
-    longer depend on the number of voxels, so the grid can be computed in
-    slabs.
+    computes in another order at the end of its blocks, which depend on
+    its number of threads), but they no longer depend on the number of
+    voxels, so the grid can be computed in slabs.
+
+    Args:
+        x: First coordinates.
+        y: Second coordinates.
+        z: Third coordinates (all three broadcast together).
+        matrix: `(4, 4)` float32 matrix.
+
+    Returns:
+        The three mapped coordinates.
     """
-    x, y, z = coords.unbind(dim=-1)
-    rows = matrix.to(coords.dtype)
+    rows = matrix.to(x.dtype)
     mapped = []
     for row in rows[:3]:
-        if coords.device.type == "cuda":
+        if x.device.type == "cuda":
             value = torch.addcmul(x * row[0], y, row[1])
             value = torch.addcmul(value, z, row[2]) + row[3]
         else:
             value = torch.addcmul(x * row[0], z, row[2]) + (y * row[1] + row[3])
         mapped.append(value)
-    return torch.stack(mapped, dim=-1)
+    return mapped[0], mapped[1], mapped[2]
 
 
 def _voxel_coordinates_to_grid(
@@ -3273,44 +3305,92 @@ def _upsample_displacement_field(
     The result has shape `(*output_shape, 3)` and approximates
     cubic B-spline interpolation for smooth deformations. With *start*
     and *stop*, only the planes `start` to `stop - 1` along the first
-    axis are computed.
+    axis are computed. See `_displacement_slab`.
+    """
+    stop = output_shape[0] if stop is None else stop
+    planes = _displacement_planes(control_points, output_shape)
+    dense = _displacement_slab(planes, output_shape[0], start, stop)
+    # (3, I, J, K) -> (I, J, K, 3)
+    return rearrange(dense, "d i j k -> i j k d")
+
+
+def _displacement_slab(
+    planes: Tensor,
+    size: int,
+    start: int,
+    stop: int,
+) -> Tensor:
+    """Planes `start` to `stop - 1` of the trilinearly upsampled field.
 
     The field is `F.interpolate(mode="trilinear", align_corners=True)`
     over the output grid, written with the indices, weights and fused
     multiply-adds of the PyTorch kernels (CPU and CUDA), so that any
-    slab of planes has the values of the whole field.
+    slab of planes has the values of the whole field. The kernels
+    interpolate along the last two axes first, so each output plane is a
+    combination of two of the *planes* given by `_displacement_planes`.
+
+    Args:
+        planes: `(3, n_i, J, K)` output of `_displacement_planes`.
+        size: Size of the first output axis.
+        start: First output plane.
+        stop: Output plane after the last one.
+
+    Returns:
+        `(3, stop - start, J, K)` displacements.
     """
-    stop = output_shape[0] if stop is None else stop
+    first, second, weight_0, weight_1 = _linear_upsampling_weights(
+        planes.shape[1],
+        size,
+        start,
+        stop,
+        planes.device,
+    )
+    return _lerp(
+        planes[:, first],
+        planes[:, second],
+        weight_0[:, None, None],
+        weight_1[:, None, None],
+    )
+
+
+def _displacement_planes(
+    control_points: Tensor,
+    output_shape: TypeThreeInts,
+) -> Tensor:
+    """Upsample each plane of control points to the last two output axes.
+
+    Args:
+        control_points: `(n_i, n_j, n_k, 3)` displacements.
+        output_shape: Spatial shape of the output grid.
+
+    Returns:
+        `(3, n_i, J, K)` bilinear interpolation of each plane, as in
+        `F.interpolate(mode="trilinear", align_corners=True)`.
+    """
     # (I, J, K, 3) -> (3, I, J, K)
     field = rearrange(control_points, "i j k d -> d i j k").float()
     device = field.device
-    num_i, num_j, num_k = field.shape[1:]
-    i0, i1, wi0, wi1 = _linear_upsampling_weights(
-        num_i, output_shape[0], start, stop, device
-    )
     j0, j1, wj0, wj1 = _linear_upsampling_weights(
-        num_j, output_shape[1], 0, output_shape[1], device
+        field.shape[2], output_shape[1], 0, output_shape[1], device
     )
     k0, k1, wk0, wk1 = _linear_upsampling_weights(
-        num_k, output_shape[2], 0, output_shape[2], device
+        field.shape[3], output_shape[2], 0, output_shape[2], device
     )
 
-    def lerp(a: Tensor, b: Tensor, w0: Tensor, w1: Tensor) -> Tensor:
-        # w0 * a + w1 * b, with one rounding for w0 * a + (w1 * b)
-        return torch.addcmul(w1 * b, w0, a)
-
     def along_k(rows: Tensor) -> Tensor:
-        return lerp(rows[..., k0], rows[..., k1], wk0, wk1)
+        return _lerp(rows[..., k0], rows[..., k1], wk0, wk1)
 
-    def plane(index: Tensor) -> Tensor:
-        rows = field[:, index]
-        first = along_k(rows[:, :, j0])
-        second = along_k(rows[:, :, j1])
-        return lerp(first, second, wj0[:, None], wj1[:, None])
+    first = along_k(field[:, :, j0])
+    second = along_k(field[:, :, j1])
+    return _lerp(first, second, wj0[:, None], wj1[:, None])
 
-    dense = lerp(plane(i0), plane(i1), wi0[:, None, None], wi1[:, None, None])
-    # (3, I, J, K) -> (I, J, K, 3)
-    return rearrange(dense, "d i j k -> i j k d")
+
+def _lerp(a: Tensor, b: Tensor, weight_a: Tensor, weight_b: Tensor) -> Tensor:
+    """Return `weight_a * a + weight_b * b`, rounded as in PyTorch kernels.
+
+    The upsampling kernels compute `fma(weight_a, a, weight_b * b)`.
+    """
+    return torch.addcmul(weight_b * b, weight_a, a)
 
 
 def _linear_upsampling_weights(
