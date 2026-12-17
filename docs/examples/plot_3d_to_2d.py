@@ -23,21 +23,26 @@ max_side = max(subject.shape)
 transform = tio.Compose(
     (
         tio.CropOrPad(max_side),
-        tio.RandomFlip(),
-        tio.RandomAffine(degrees=360),
+        tio.Flip(axes=0, flip_probability=0.5),
+        tio.Affine(degrees=(-360, 360)),
     )
 )
-dataset = tio.SubjectsDataset(subjects, transform=transform)
 patch_size = (max_side, max_side, 1)  # 2D slices
 
 
 def plot_batch(sampler):
-    queue = tio.Queue(dataset, max_queue_length, patches_per_volume, sampler)
+    queue = tio.Queue(
+        subjects,
+        sampler,
+        max_length=max_queue_length,
+        patches_per_volume=patches_per_volume,
+        transform=transform,
+    )
     loader = tio.SubjectsLoader(queue, batch_size=16)
-    batch = tio.utils.get_first_item(loader)
+    batch = next(iter(loader))
 
     _, axes = plt.subplots(4, 4, figsize=(12, 10))
-    for ax, im in zip(axes.flatten(), batch["t1"]["data"], strict=True):
+    for ax, im in zip(axes.flatten(), batch.t1.data, strict=True):
         ax.imshow(im.squeeze(), cmap="gray")
     plt.suptitle(sampler.__class__.__name__)
     plt.tight_layout()
@@ -49,7 +54,7 @@ def plot_batch(sampler):
 # When a :class:`torchio.UniformSampler` is used,
 # some of the patches don't contain much useful information:
 
-sampler = tio.UniformSampler(patch_size)
+sampler = tio.UniformSampler(subject, patch_size)
 plot_batch(sampler)
 
 # %%
@@ -59,7 +64,7 @@ plot_batch(sampler)
 # for a :class:`torchio.WeightedSampler`. That way, we ensure that the center
 # of all patches correspond to brain tissue.
 
-sampler = tio.WeightedSampler(patch_size, probability_map="brain")
+sampler = tio.WeightedSampler(subject, patch_size, probability_map="brain")
 plot_batch(sampler)
 
 plt.show()

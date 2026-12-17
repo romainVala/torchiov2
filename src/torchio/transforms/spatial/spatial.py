@@ -313,7 +313,9 @@ class Spatial(SpatialTransform):
         are not randomizable.
 
     Examples:
+        >>> import torch
         >>> import torchio as tio
+        >>> subject = tio.Subject(t1=tio.ScalarImage(torch.rand(1, 32, 32, 32)))
         >>> # Resample to 1 mm isotropic with a random rotation
         >>> transform = tio.Spatial(
         ...     target=1,

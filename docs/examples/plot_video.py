@@ -4,7 +4,7 @@ Transform video
 
 In this example, we use ``torchio.Resample((2, 2, 1))`` to divide the spatial
 size of the clip (height and width) by two and
-``RandomAffine(degrees=(0, 0, 20))`` to rotate a maximum of 20 degrees around
+``Affine(degrees=(0, 0, 0, 0, -20, 20))`` to rotate a maximum of 20 degrees around
 the time axis.
 """
 
@@ -60,7 +60,7 @@ original_animation = plot_gif(image)
 transform = tio.Compose(
     (
         tio.Resample((2, 2, 1)),
-        tio.RandomAffine(degrees=(0, 0, 20)),
+        tio.Affine(degrees=(0, 0, 0, 0, -20, 20)),
     )
 )
 

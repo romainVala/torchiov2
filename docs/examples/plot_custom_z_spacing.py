@@ -28,8 +28,9 @@ class ResampleZ:
 
 torch.manual_seed(42)
 image = tio.datasets.FPG().t1
-transforms = tio.ToCanonical(), ResampleZ(spacing_z=7)
-transform = tio.Compose(transforms)
-transformed = transform(image)
+# ResampleZ reads the spacing of its input, so it is applied after the
+# reorientation instead of being composed with it
+reoriented = tio.Reorient("RAS")(image)
+transformed = ResampleZ(spacing_z=7)(reoriented)
 subject = tio.Subject(original=image, transformed=transformed)
 subject.plot()
