@@ -67,6 +67,22 @@ _TRANSFORMS: dict[str, Callable[[str, str], tio.Transform]] = {
         image_interpolation=image,
         label_interpolation=label,
     ),
+    "elastic_trilinear": lambda image, label: tio.ElasticDeformation(
+        max_displacement=1.5,
+        num_control_points=(5, 6, 7),
+        elastic_model="trilinear",
+        image_interpolation=image,
+        label_interpolation=label,
+    ),
+    "spatial_elastic_first_trilinear": lambda image, label: tio.Spatial(
+        degrees=(-9, 9),
+        max_displacement=1.5,
+        num_control_points=5,
+        affine_first=False,
+        elastic_model="trilinear",
+        image_interpolation=image,
+        label_interpolation=label,
+    ),
     "spatial_elastic_first": lambda image, label: tio.Spatial(
         degrees=(-9, 9),
         max_displacement=1.5,
@@ -169,6 +185,18 @@ def test_upsampled_field_matches_interpolate(device: str) -> None:
         control_points, shape, start=40, stop=47
     )
     assert torch.equal(slab, field[40:47])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_bspline_slab_matches_whole_field(device: str) -> None:
+    generator = torch.Generator().manual_seed(0)
+    control_points = (torch.randn(7, 6, 5, 3, generator=generator) * 3).to(device)
+    shape = (97, 83, 71)
+    planes = spatial._bspline_planes(control_points, shape)
+    whole = spatial._bspline_slab(planes, shape[0], 0, shape[0])
+    for start, stop in ((0, 1), (40, 47), (96, 97)):
+        slab = spatial._bspline_slab(planes, shape[0], start, stop)
+        assert torch.equal(slab, whole[:, start:stop])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

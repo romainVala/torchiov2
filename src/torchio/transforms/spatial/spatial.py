@@ -122,12 +122,18 @@ TypeInterpolation: TypeAlias = TypeLabelInterpolation
 TypeCenter: TypeAlias = Literal["image", "origin"]
 TypeAntialias: TypeAlias = bool | Literal["gaussian", "box"]
 TypePadValue: TypeAlias = Literal["minimum", "mean", "otsu"]
+TypeElasticModel: TypeAlias = Literal["bspline", "trilinear"]
 
 #: Partial-volume label interpolation mode. Only valid for label maps: the map
 #: is one-hot encoded, each channel is resampled linearly, and the per-voxel
 #: argmax recovers the discrete labels (see `_resample_label_partial_volume`).
 LABEL_INTERPOLATION = "label"
 BOX_ANTIALIAS = "box"
+#: Elastic field models: cubic B-spline of the control points on the grid of
+#: ITK's BSplineTransformInitializer (as in TorchIO 1), or trilinear
+#: interpolation of control points placed from the first to the last voxel.
+BSPLINE_ELASTIC_MODEL = "bspline"
+TRILINEAR_ELASTIC_MODEL = "trilinear"
 
 _SUPPORTED_INTERPOLATIONS = (
     "nearest",
@@ -240,6 +246,18 @@ class Spatial(SpatialTransform):
             before the elastic field.  If `False`, apply the elastic
             field first.  The difference is significant for large
             transforms.
+        elastic_model: How the control points define the dense
+            displacement field. `"bspline"` (default) is the cubic
+            B-spline of ITK's `BSplineTransform`, as in TorchIO 1 and
+            SimpleITK: the $n$ control points along an axis of $N$
+            voxels form a grid with $n - 3$ intervals that covers the
+            image and extends one interval beyond it on each side, and
+            the field is smooth (twice continuously differentiable).
+            `"trilinear"` interpolates control points placed from the
+            first to the last voxel center: the field passes through the
+            control points but its derivatives jump between grid
+            cells, so the same control points give a larger and less
+            regular deformation.
         image_interpolation: Interpolation for
             [`ScalarImage`][torchio.ScalarImage] instances.  `"linear"`
             (default) or `"nearest"` use a fast path; higher-order
@@ -352,6 +370,7 @@ class Spatial(SpatialTransform):
         max_displacement: TypeParameterValue = 0.0,
         locked_borders: int = 2,
         affine_first: bool = True,
+        elastic_model: TypeElasticModel = BSPLINE_ELASTIC_MODEL,
         image_interpolation: TypeImageInterpolation | int = "linear",
         label_interpolation: TypeLabelInterpolation | int = "nearest",
         one_hot_label_interpolation: TypeImageInterpolation | int = "linear",
@@ -383,6 +402,7 @@ class Spatial(SpatialTransform):
             )
             raise ValueError(msg)
         self.affine_first = affine_first
+        self.elastic_model = _parse_elastic_model(elastic_model)
         parsed_image_interpolation = _parse_interpolation(image_interpolation)
         if parsed_image_interpolation == LABEL_INTERPOLATION:
             msg = (
@@ -490,6 +510,7 @@ class Spatial(SpatialTransform):
             "selected_images": list(images.keys()),
             "original": _serialize_space((first_shape, first_affine)),
             "affine_first": self.affine_first,
+            "elastic_model": self.elastic_model,
             "image_interpolation": self.image_interpolation,
             "label_interpolation": self.label_interpolation,
             "one_hot_label_interpolation": self.one_hot_label_interpolation,
@@ -630,6 +651,8 @@ class Spatial(SpatialTransform):
             control_points=control_points,
             max_displacement=max_displacement,
             affine_first=params["affine_first"],
+            # Parameters recorded before the B-spline model used trilinear
+            elastic_model=params.get("elastic_model", TRILINEAR_ELASTIC_MODEL),
             image_interpolation=params["image_interpolation"],
             label_interpolation=params["label_interpolation"],
             one_hot_label_interpolation=params.get(
@@ -671,6 +694,7 @@ class Spatial(SpatialTransform):
         common: dict[str, Any] = {
             "target": original_space,
             "affine_first": not params["affine_first"],
+            "elastic_model": params.get("elastic_model", TRILINEAR_ELASTIC_MODEL),
             "image_interpolation": params["image_interpolation"],
             "label_interpolation": params["label_interpolation"],
             "one_hot_label_interpolation": params.get(
@@ -725,6 +749,7 @@ class _SpatialInverse(SpatialTransform):
         affine_matrix: npt.ArrayLike | None,
         control_points: TypeControlPoints | None,
         affine_first: bool,
+        elastic_model: TypeElasticModel = BSPLINE_ELASTIC_MODEL,
         image_interpolation: TypeImageInterpolation,
         label_interpolation: TypeLabelInterpolation,
         one_hot_label_interpolation: TypeImageInterpolation = "linear",
@@ -747,6 +772,7 @@ class _SpatialInverse(SpatialTransform):
         )
         self.per_sample = per_sample
         self.affine_first = affine_first
+        self.elastic_model = _parse_elastic_model(elastic_model)
         self.image_interpolation = cast(
             TypeImageInterpolation,
             _parse_interpolation(image_interpolation),
@@ -779,6 +805,7 @@ class _SpatialInverse(SpatialTransform):
             control_points=self.control_points,
             max_displacement=max_displacement,
             affine_first=self.affine_first,
+            elastic_model=self.elastic_model,
             image_interpolation=self.image_interpolation,
             label_interpolation=self.label_interpolation,
             one_hot_label_interpolation=self.one_hot_label_interpolation,
@@ -927,7 +954,8 @@ class ElasticDeformation(Spatial):
     only the elastic parameters.
 
     A random displacement is assigned to a coarse grid of control
-    points and trilinearly upsampled to the image resolution.
+    points and interpolated to the image resolution with a cubic
+    B-spline (default) or trilinearly, see *elastic_model*.
 
     Args:
         control_points: See [`Spatial`][torchio.Spatial].
@@ -935,6 +963,7 @@ class ElasticDeformation(Spatial):
         max_displacement: See [`Spatial`][torchio.Spatial].
             Default: `7.5` mm.
         locked_borders: See [`Spatial`][torchio.Spatial].
+        elastic_model: See [`Spatial`][torchio.Spatial].
         image_interpolation: See [`Spatial`][torchio.Spatial].
         label_interpolation: See [`Spatial`][torchio.Spatial].
         one_hot_label_interpolation: See [`Spatial`][torchio.Spatial].
@@ -956,6 +985,7 @@ class ElasticDeformation(Spatial):
         num_control_points: int | TypeThreeInts = 7,
         max_displacement: TypeParameterValue = 7.5,
         locked_borders: int = 2,
+        elastic_model: TypeElasticModel = BSPLINE_ELASTIC_MODEL,
         image_interpolation: TypeImageInterpolation | int = "linear",
         label_interpolation: TypeLabelInterpolation | int = "nearest",
         one_hot_label_interpolation: TypeImageInterpolation | int = "linear",
@@ -966,6 +996,7 @@ class ElasticDeformation(Spatial):
             num_control_points=num_control_points,
             max_displacement=max_displacement,
             locked_borders=locked_borders,
+            elastic_model=elastic_model,
             image_interpolation=image_interpolation,
             label_interpolation=label_interpolation,
             one_hot_label_interpolation=one_hot_label_interpolation,
@@ -1068,6 +1099,7 @@ def _build_grid_per_sample_checked(
     output_shape: TypeThreeInts,
     output_affine: AffineMatrix,
     affine_first: bool,
+    elastic_model: TypeElasticModel = BSPLINE_ELASTIC_MODEL,
 ) -> _PerSampleSamplingGrid:
     """Build per-element sampling grids after validating the batch size.
 
@@ -1110,6 +1142,7 @@ def _build_grid_per_sample_checked(
             control_points=per_sample.control_points[index],
             max_displacement=per_sample.max_displacements[index],
             affine_first=affine_first,
+            elastic_model=elastic_model,
             device=first_img_batch.data.device,
         )
         for index in range(len(per_sample.affine_matrices))
@@ -1175,6 +1208,7 @@ def _apply_spatial_to_batch(
     control_points: Tensor | None,
     max_displacement: tuple[float, float, float] | None,
     affine_first: bool,
+    elastic_model: TypeElasticModel = BSPLINE_ELASTIC_MODEL,
     image_interpolation: TypeImageInterpolation,
     label_interpolation: TypeLabelInterpolation,
     one_hot_label_interpolation: TypeImageInterpolation = "linear",
@@ -1264,6 +1298,7 @@ def _apply_spatial_to_batch(
                 control_points=control_points,
                 max_displacement=max_displacement,
                 affine_first=affine_first,
+                elastic_model=elastic_model,
                 device=img_batch.data.device,
             )
         else:
@@ -1275,6 +1310,7 @@ def _apply_spatial_to_batch(
                 output_shape=output_shape,
                 output_affine=output_affine,
                 affine_first=affine_first,
+                elastic_model=elastic_model,
             )
         for name in names:
             _resample_image_batch(
@@ -2367,11 +2403,13 @@ class _SamplingGrid(_GridSlabs):
         control_points: Tensor | None,
         max_displacement: tuple[float, float, float] | None,
         affine_first: bool,
+        elastic_model: TypeElasticModel = BSPLINE_ELASTIC_MODEL,
         device: torch.device,
     ) -> None:
         super().__init__(input_shape, output_shape)
         self.device = device
         self.affine_first = affine_first
+        self.elastic_model = elastic_model
         self.mapping = _output_to_input_voxel_matrix(
             input_affine=input_affine,
             output_affine=output_affine,
@@ -2389,6 +2427,7 @@ class _SamplingGrid(_GridSlabs):
             max_displacement,
             output_shape,
             output_spacing,
+            elastic_model=elastic_model,
         )
         self.control_points = control_points.to(device=device, dtype=torch.float32)
         # Convert mm displacements to voxel offsets using the spacing.
@@ -2397,7 +2436,9 @@ class _SamplingGrid(_GridSlabs):
             dtype=torch.float32,
             device=device,
         )
-        if affine_first:
+        if affine_first and elastic_model == BSPLINE_ELASTIC_MODEL:
+            self.field_planes = _bspline_planes(self.control_points, output_shape)
+        elif affine_first:
             self.field_planes = _displacement_planes(
                 self.control_points,
                 output_shape,
@@ -2442,10 +2483,11 @@ class _SamplingGrid(_GridSlabs):
             _map_voxel_axes(x, y, z, self.affine_in_output),
             dim=-1,
         )
-        displacement = _sample_displacement_field(
+        displacement = _displacement_at(
             self.control_points,
             mapped,
             self.output_shape,
+            elastic_model=self.elastic_model,
         )
         deformed = mapped + displacement / self.output_spacing
         return _apply_voxel_mapping(deformed, self.output_to_input)
@@ -2457,6 +2499,8 @@ class _SamplingGrid(_GridSlabs):
         another field model only needs to return the same `(3, planes, J,
         K)` values for any slab, identical to those of the whole field.
         """
+        if self.elastic_model == BSPLINE_ELASTIC_MODEL:
+            return _bspline_slab(self.field_planes, self.output_shape[0], start, stop)
         return _displacement_slab(
             self.field_planes,
             self.output_shape[0],
@@ -2488,6 +2532,7 @@ def _build_sampling_grid(
     control_points: Tensor | None,
     max_displacement: tuple[float, float, float] | None,
     affine_first: bool,
+    elastic_model: TypeElasticModel = BSPLINE_ELASTIC_MODEL,
     device: torch.device,
 ) -> Tensor:
     """Build a sampling grid in **input voxel coordinates**.
@@ -2525,6 +2570,7 @@ def _build_sampling_grid(
         control_points=control_points,
         max_displacement=max_displacement,
         affine_first=affine_first,
+        elastic_model=elastic_model,
         device=device,
     ).full()
 
@@ -3302,6 +3348,172 @@ def _otsu_threshold(values: Tensor) -> float:
     return best_threshold
 
 
+#: Domain of ITK's BSplineTransformInitializer in voxel units: it starts
+#: 0.625 voxel before the first voxel center and is N + 0.25 voxels long.
+_BSPLINE_DOMAIN_START = -0.625
+_BSPLINE_DOMAIN_MARGIN = 0.25
+_BSPLINE_CHUNK_POINTS = 2**20
+
+
+def _cubic_bspline(t: Tensor) -> Tensor:
+    """Centered cubic B-spline basis function."""
+    t = t.abs()
+    inner = 2 / 3 - t**2 + t**3 / 2
+    outer = (2 - t).clamp(min=0) ** 3 / 6
+    return torch.where(t < 1, inner, outer)
+
+
+def _bspline_coordinates(
+    positions: Tensor,
+    size: int,
+    num_points: int,
+) -> Tensor:
+    """Voxel coordinates -> coordinates on the control point grid.
+
+    Control point $k$ is at voxel coordinate
+    $-0.625 + (k - 1) h$ with $h = (N + 0.25) / (n - 3)$, the layout of
+    ITK's `BSplineTransformInitializer` with a mesh of $n - 3$ intervals.
+    """
+    spacing = (size + _BSPLINE_DOMAIN_MARGIN) / (num_points - 3)
+    return (positions - _BSPLINE_DOMAIN_START) / spacing + 1
+
+
+def _bspline_matrix(size: int, num_points: int, device: torch.device) -> Tensor:
+    """`(size, num_points)` B-spline weights of each voxel of an axis."""
+    voxels = torch.arange(size, dtype=torch.float64, device=device)
+    coordinates = _bspline_coordinates(voxels, size, num_points)
+    points = torch.arange(num_points, dtype=torch.float64, device=device)
+    return _cubic_bspline(coordinates[:, None] - points[None])
+
+
+def _bspline_planes(control_points: Tensor, output_shape: TypeThreeInts) -> Tensor:
+    """Contract the B-spline along the last two axes, `(3, n_i, J, K)`.
+
+    The two small contractions are computed once, in float64; the first
+    axis is contracted per slab by `_bspline_slab`.
+    """
+    device = control_points.device
+    weights_j = _bspline_matrix(output_shape[1], control_points.shape[1], device)
+    weights_k = _bspline_matrix(output_shape[2], control_points.shape[2], device)
+    field = control_points.to(torch.float64)
+    field = einsum(field, weights_k, "i j k d, z k -> i j z d")
+    field = einsum(field, weights_j, "i j z d, y j -> d i y z")
+    return field.to(control_points.dtype).contiguous()
+
+
+def _bspline_slab(planes: Tensor, size: int, start: int, stop: int) -> Tensor:
+    """B-spline field of the output planes `start` to `stop - 1`.
+
+    Each output plane is the weighted sum of its 4 neighboring planes of
+    *planes*, always added in the same order, so a slab is bitwise equal
+    to the same planes of the whole field.
+
+    Returns:
+        `(3, stop - start, J, K)` displacements.
+    """
+    num_points = planes.shape[1]
+    positions = torch.arange(start, stop, dtype=torch.float64, device=planes.device)
+    coordinate = _bspline_coordinates(positions, size, num_points)
+    first = torch.floor(coordinate).long() - 1
+    output = torch.zeros(
+        (3, stop - start, *planes.shape[2:]),
+        dtype=planes.dtype,
+        device=planes.device,
+    )
+    for tap in range(4):
+        index = first + tap
+        weight = _cubic_bspline(coordinate - index)
+        weight = torch.where((index >= 0) & (index < num_points), weight, 0)
+        neighbors = planes[:, index.clamp(0, num_points - 1)]
+        output.addcmul_(weight.to(planes.dtype)[None, :, None, None], neighbors)
+    return output
+
+
+def _dense_displacement_field(
+    control_points: Tensor,
+    output_shape: TypeThreeInts,
+    *,
+    elastic_model: TypeElasticModel,
+) -> Tensor:
+    """Displacement in mm at every output voxel, `(I, J, K, 3)`."""
+    if elastic_model == TRILINEAR_ELASTIC_MODEL:
+        return _upsample_displacement_field(control_points, output_shape)
+    planes = _bspline_planes(control_points, output_shape)
+    field = _bspline_slab(planes, output_shape[0], 0, output_shape[0])
+    return rearrange(field, "d i j k -> i j k d")
+
+
+def _displacement_at(
+    control_points: Tensor,
+    coords: Tensor,
+    output_shape: TypeThreeInts,
+    *,
+    elastic_model: TypeElasticModel,
+) -> Tensor:
+    """Displacement in mm at arbitrary output voxel coordinates.
+
+    Args:
+        control_points: `(n_i, n_j, n_k, 3)` displacements in mm.
+        coords: `(..., 3)` output voxel coordinates.
+        output_shape: Spatial shape of the output grid.
+        elastic_model: Field model.
+
+    Returns:
+        `(..., 3)` displacements in mm. With the B-spline model, points
+        outside the B-spline domain are not displaced, as in ITK.
+    """
+    if elastic_model == TRILINEAR_ELASTIC_MODEL:
+        return _sample_displacement_field(control_points, coords, output_shape)
+    flat = coords.reshape(-1, 3)
+    output = torch.empty_like(flat)
+    for start in range(0, flat.shape[0], _BSPLINE_CHUNK_POINTS):
+        chunk = flat[start : start + _BSPLINE_CHUNK_POINTS]
+        output[start : start + _BSPLINE_CHUNK_POINTS] = _bspline_at(
+            control_points,
+            chunk,
+            output_shape,
+        )
+    return output.reshape(coords.shape)
+
+
+def _bspline_at(
+    control_points: Tensor,
+    points: Tensor,
+    output_shape: TypeThreeInts,
+) -> Tensor:
+    """B-spline displacement at `(P, 3)` output voxel coordinates."""
+    num_points = control_points.shape[:3]
+    strides = (num_points[1] * num_points[2], num_points[2], 1)
+    flat = control_points.reshape(-1, 3)
+    taps = torch.arange(4, device=points.device)
+    offsets = []
+    weights = []
+    inside = torch.ones(points.shape[0], dtype=torch.bool, device=points.device)
+    for axis in range(3):
+        position = points[:, axis].to(torch.float64)
+        size = output_shape[axis]
+        inside &= (position >= _BSPLINE_DOMAIN_START) & (
+            position <= size + _BSPLINE_DOMAIN_START + _BSPLINE_DOMAIN_MARGIN
+        )
+        coordinate = _bspline_coordinates(position, size, num_points[axis])
+        index = torch.floor(coordinate).long()[:, None] - 1 + taps[None]
+        weight = _cubic_bspline(coordinate[:, None] - index)
+        valid = (index >= 0) & (index < num_points[axis])
+        weight = torch.where(valid & inside[:, None], weight, 0)
+        offsets.append(index.clamp(0, num_points[axis] - 1) * strides[axis])
+        weights.append(weight.to(control_points.dtype))
+    displacement = torch.zeros_like(points, dtype=control_points.dtype)
+    for a in range(4):
+        for b in range(4):
+            offset_ab = offsets[0][:, a] + offsets[1][:, b]
+            weight_ab = weights[0][:, a] * weights[1][:, b]
+            for c in range(4):
+                values = flat.index_select(0, offset_ab + offsets[2][:, c])
+                weight = weight_ab * weights[2][:, c]
+                displacement.addcmul_(weight[:, None], values)
+    return displacement
+
+
 def _upsample_displacement_field(
     control_points: Tensor,
     output_shape: TypeThreeInts,
@@ -3311,8 +3523,9 @@ def _upsample_displacement_field(
 ) -> Tensor:
     """Trilinearly upsample a coarse `(n_i, n_j, n_k, 3)` field.
 
-    The result has shape `(*output_shape, 3)` and approximates
-    cubic B-spline interpolation for smooth deformations. With *start*
+    The result has shape `(*output_shape, 3)`; this is the
+    `"trilinear"` elastic model, see `_bspline_planes` for the B-spline
+    one. With *start*
     and *stop*, only the planes `start` to `stop - 1` along the first
     axis are computed. See `_displacement_slab`.
     """
@@ -3438,6 +3651,8 @@ def _check_folding(
     max_displacement: tuple[float, float, float],
     shape: TypeThreeInts,
     spacing: np.ndarray,
+    *,
+    elastic_model: TypeElasticModel = TRILINEAR_ELASTIC_MODEL,
 ) -> None:
     """Warn if the displacement magnitude may cause grid folding.
 
@@ -3447,12 +3662,16 @@ def _check_folding(
     points. The field is the trilinear interpolation of control points
     placed from the first to the last voxel center, so along an axis
     with $n$ points and $N$ voxels of size $s$ they are
-    $(N - 1) s / (n - 1)$ apart. (The B-spline grid of TorchIO 1 had
-    $n - 3$ intervals over the image instead.)
+    $(N - 1) s / (n - 1)$ apart. With the B-spline model, the grid has
+    $n - 3$ intervals over the image, $N s / (n - 3)$ as in TorchIO 1.
     """
     num_control_points = np.array(control_points.shape[:-1], dtype=np.float64)
-    extent = (np.array(shape, dtype=np.float64) - 1) * spacing
-    grid_spacing = extent / (num_control_points - 1)
+    if elastic_model == BSPLINE_ELASTIC_MODEL:
+        extent = np.array(shape, dtype=np.float64) * spacing
+        grid_spacing = extent / (num_control_points - 3)
+    else:
+        extent = (np.array(shape, dtype=np.float64) - 1) * spacing
+        grid_spacing = extent / (num_control_points - 1)
     conflicts = np.array(max_displacement, dtype=np.float64) > grid_spacing / 2
     if np.any(conflicts):
         (where,) = np.where(conflicts)
@@ -3944,6 +4163,14 @@ def _parse_num_control_points(
             )
             raise ValueError(msg)
     return parsed
+
+
+def _parse_elastic_model(value: str) -> TypeElasticModel:
+    """Validate the elastic field model."""
+    if value not in (BSPLINE_ELASTIC_MODEL, TRILINEAR_ELASTIC_MODEL):
+        msg = f'elastic_model must be "bspline" or "trilinear", got {value!r}'
+        raise ValueError(msg)
+    return value
 
 
 def _parse_locked_borders(value: int) -> int:

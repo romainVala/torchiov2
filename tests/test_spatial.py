@@ -17,6 +17,8 @@ from torchio.transforms.spatial.spatial import _build_sampling_grid
 from torchio.transforms.spatial.spatial import _check_folding
 from torchio.transforms.spatial.spatial import _check_shared_space
 from torchio.transforms.spatial.spatial import _compute_channel_pad_value
+from torchio.transforms.spatial.spatial import _dense_displacement_field
+from torchio.transforms.spatial.spatial import _displacement_at
 from torchio.transforms.spatial.spatial import _is_spacing_list
 from torchio.transforms.spatial.spatial import _is_spacing_tuple
 from torchio.transforms.spatial.spatial import _is_target_space_tuple
@@ -110,6 +112,7 @@ class TestSpatial:
             control_points=control_points,
             max_displacement=(0.0, 0.0, 0.0),
             affine_first=affine_first,
+            elastic_model="trilinear",
             device=torch.device("cpu"),
         )
         x = torch.arange(9, dtype=torch.float32)
@@ -795,6 +798,102 @@ class TestSpatialPerInstance:
         )
         assert any(exact)
         assert any(changed)
+
+
+class TestElasticModel:
+    def test_bspline_is_the_default(self) -> None:
+        assert tio.ElasticDeformation().elastic_model == "bspline"
+        assert tio.Spatial().elastic_model == "bspline"
+
+    def test_invalid_model_raises(self) -> None:
+        with pytest.raises(ValueError, match="elastic_model"):
+            tio.ElasticDeformation(elastic_model="cubic")  # type: ignore[arg-type]
+
+    def test_bspline_field_is_smooth(self) -> None:
+        # The second difference of the trilinear field is zero inside the
+        # cells and spikes at the control points; the B-spline one is small
+        # everywhere
+        torch.manual_seed(0)
+        control_points = torch.zeros(7, 7, 7, 3)
+        control_points[2:5, 2:5, 2:5] = torch.rand(3, 3, 3, 3) * 6 - 3
+        shape = (96, 96, 96)
+        curvature = {}
+        for model in ("bspline", "trilinear"):
+            field = _dense_displacement_field(
+                control_points,
+                shape,
+                elastic_model=model,  # type: ignore[arg-type]
+            )
+            curvature[model] = field.diff(n=2, dim=0).abs().max()
+        assert curvature["bspline"] < curvature["trilinear"] / 10
+
+    def test_field_at_points_matches_dense_field(self) -> None:
+        # The elastic-first path reads the field at arbitrary points
+        torch.manual_seed(0)
+        control_points = torch.rand(6, 5, 7, 3) - 0.5
+        shape = (12, 10, 14)
+        dense = _dense_displacement_field(
+            control_points,
+            shape,
+            elastic_model="bspline",
+        )
+        coords = torch.stack(
+            torch.meshgrid(
+                *(torch.arange(n, dtype=torch.float32) for n in shape), indexing="ij"
+            ),
+            dim=-1,
+        )
+        at_points = _displacement_at(
+            control_points,
+            coords,
+            shape,
+            elastic_model="bspline",
+        )
+        torch.testing.assert_close(at_points, dense)
+
+    def test_bspline_is_zero_outside_its_domain(self) -> None:
+        control_points = torch.ones(5, 5, 5, 3)
+        coords = torch.tensor([[-0.7, 3.0, 3.0], [3.0, 3.0, 10.4], [3.0, 3.0, 3.0]])
+        displacement = _displacement_at(
+            control_points,
+            coords,
+            (10, 10, 10),
+            elastic_model="bspline",
+        )
+        assert displacement[:2].abs().max() == 0
+        assert displacement[2].abs().min() > 0
+
+    def test_history_without_model_replays_trilinear(self) -> None:
+        # Parameters recorded before the B-spline model must replay the
+        # trilinear field they were made with
+        subject = _make_subject()
+        control_points = torch.zeros(5, 5, 5, 3)
+        control_points[2, 2, 2] = torch.tensor([0.5, -0.3, 0.4])
+        trilinear = tio.ElasticDeformation(
+            control_points=control_points,
+            elastic_model="trilinear",
+        )
+        expected = trilinear(subject)
+        params = dict(expected.applied_transforms[-1].params)
+        params.pop("elastic_model")
+        bspline = tio.ElasticDeformation(control_points=control_points)
+        replayed = bspline.apply_with_params(subject, params)
+        torch.testing.assert_close(replayed.t1.data, expected.t1.data)
+
+    def test_folding_threshold_follows_the_model(self) -> None:
+        # 7 points over 96 voxels: B-spline intervals 96 / 4 = 24 mm,
+        # trilinear 95 / 6 = 15.8 mm; 10 mm only warns with trilinear
+        kwargs = {
+            "control_points": np.zeros((7, 7, 7, 3)),
+            "max_displacement": (10.0, 10.0, 10.0),
+            "shape": (96, 96, 96),
+            "spacing": np.array([1.0, 1.0, 1.0]),
+        }
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            _check_folding(**kwargs, elastic_model="bspline")
+        with pytest.warns(RuntimeWarning, match="folding"):
+            _check_folding(**kwargs, elastic_model="trilinear")
 
 
 class TestElasticDeformation:

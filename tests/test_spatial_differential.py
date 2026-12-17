@@ -89,6 +89,27 @@ def _sitk_displacement(
     return sitk.DisplacementFieldTransform(sitk.Cast(image, sitk.sitkVectorFloat64))
 
 
+def _sitk_bspline(
+    control_points: np.ndarray,
+    reference: sitk.Image,
+) -> sitk.BSplineTransform:
+    """The B-spline transform of TorchIO 1, from the same control points.
+
+    The displacements are in mm along the voxel axes of a RAS-aligned
+    grid; SimpleITK expects them in LPS. ITK orders its grid along the
+    physical axes, so it is reversed along the voxel axes that point to
+    negative LPS coordinates (i and j of a RAS-aligned image), while
+    TorchIO orders the control points along the voxel axes.
+    """
+    mesh = [n - 3 for n in control_points.shape[:3]]
+    transform = sitk.BSplineTransformInitializer(reference, mesh)
+    direction = np.array(reference.GetDirection()).reshape(3, 3)
+    reversed_axes = tuple(np.flatnonzero(np.diag(direction) < 0))
+    lps = np.flip(control_points, axis=reversed_axes) @ _RAS_TO_LPS.T
+    transform.SetParameters(lps.flatten(order="F").tolist())
+    return transform
+
+
 def _reference(
     data: np.ndarray,
     affine: np.ndarray,
@@ -101,11 +122,13 @@ def _reference(
     matrix = params.get("affine_matrix")
     points = params.get("control_points")
     affine_part = None if matrix is None else _sitk_affine(np.asarray(matrix))
-    elastic_part = (
-        None
-        if points is None
-        else _sitk_displacement(np.asarray(points), image, data.shape)
-    )
+    elastic_part = None
+    if points is not None:
+        points = np.asarray(points)
+        if params.get("elastic_model") == "trilinear":
+            elastic_part = _sitk_displacement(points, image, data.shape)
+        else:
+            elastic_part = _sitk_bspline(points, image)
     # The composite applies the last transform added first. With
     # affine_first, the output point x is sampled at T^-1(x + d(x)).
     parts = [affine_part, elastic_part]
@@ -162,12 +185,14 @@ class TestAgainstSimpleITK:
         else:
             np.testing.assert_allclose(result[inside], expected[inside], atol=2e-5)
 
+    @pytest.mark.parametrize("elastic_model", ["bspline", "trilinear"])
     @pytest.mark.parametrize("interpolation", ["linear", "cubic"])
-    def test_elastic(self, interpolation: str) -> None:
+    def test_elastic(self, interpolation: str, elastic_model: str) -> None:
         torch.manual_seed(1)
         transform = tio.ElasticDeformation(
             num_control_points=7,
             max_displacement=(1, 3),
+            elastic_model=elastic_model,
             image_interpolation=interpolation,
             default_pad_value=0,
         )
@@ -176,10 +201,16 @@ class TestAgainstSimpleITK:
         inside = _interior(SHAPE, 4)
         np.testing.assert_allclose(result[inside], expected[inside], atol=2e-5)
 
+    @pytest.mark.parametrize("elastic_model", ["bspline", "trilinear"])
     @pytest.mark.parametrize("affine_first", [True, False])
-    def test_spatial_combined_is_one_interpolation(self, affine_first: bool) -> None:
+    def test_spatial_combined_is_one_interpolation(
+        self,
+        affine_first: bool,
+        elastic_model: str,
+    ) -> None:
         torch.manual_seed(2)
         transform = tio.Spatial(
+            elastic_model=elastic_model,
             degrees=(5, 10),
             scales=(0.9, 1.1),
             translation=(-3, 3),
