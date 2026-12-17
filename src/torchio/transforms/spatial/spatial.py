@@ -796,6 +796,17 @@ class Resample(Spatial):
         antialias: See [`Spatial`][torchio.Spatial].
         **kwargs: See [`Transform`][torchio.Transform].
 
+    Warning:
+        `antialias="box"` (exact partial volumes) only supports output
+        grids whose axes are aligned with the input axes: resampling to
+        a spacing, or to a reference image with the same orientation.
+        An oblique image is fine as long as the output keeps its
+        orientation. A target grid rotated with respect to the input,
+        e.g. a reference image with another orientation, raises a
+        `ValueError`; there is no exact partial volume path for it yet.
+        The other modes accept any target but are not exact when
+        downsampling.
+
     Examples:
         >>> import torchio as tio
         >>> transform = tio.Resample(2)               # 2 mm isotropic
