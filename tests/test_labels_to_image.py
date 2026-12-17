@@ -311,3 +311,22 @@ class TestLabelsToImagePartialVolumes:
     def test_subvoxels_must_be_positive(self) -> None:
         with pytest.raises(ValueError, match="subvoxels"):
             tio.LabelsToImage(subvoxels=0)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+    def test_counts_are_normalized_without_float_copy(self) -> None:
+        from torchio.transforms.intensity.labels_to_image import _generate_element
+
+        channels, shape = 64, (64, 64, 64)
+        labels = torch.randint(0, channels, shape, device="cuda")
+        counts = torch.zeros(channels, *shape, dtype=torch.uint8, device="cuda")
+        counts.scatter_(0, labels[None], 8)
+        del labels
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        means = dict.fromkeys(range(channels), 0.5)
+        _generate_element(counts, means, dict.fromkeys(range(channels), 0.1), 0)
+        torch.cuda.synchronize()
+        extra = torch.cuda.max_memory_allocated() - before
+        # A float32 copy of the counts would need 4 times their size
+        assert extra < counts.numel()

@@ -322,7 +322,11 @@ def _generate_element(
         output = result[slab]
         total = None
         if normalize:
-            total = data.sum(dim=0, dtype=torch.float32)
+            # Channel by channel: a float copy of all the channels of the
+            # slab would need 4 bytes per voxel and channel
+            total = torch.zeros(data.shape[1:], device=data.device)
+            for channel in data:
+                total += channel
         for label_val, mean, std in labels:
             if partial_volumes:
                 weights = data[label_val]
